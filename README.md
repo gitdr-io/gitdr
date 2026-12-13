@@ -130,12 +130,12 @@ cosign verify-blob checksums.txt \
 sha256sum --ignore-missing -c checksums.txt
 ```
 
-The image and the chart are signed by the same workflow:
+The image and the chart are signed by the same workflow, in the legacy signature format. cosign 3.1.6 and later look for a bundle by default and need `--new-bundle-format=false` to find it:
 
 ```
-cosign verify ghcr.io/gitdr-io/gitdr:$VERSION \
+cosign verify ghcr.io/gitdr-io/gitdr:$VERSION --new-bundle-format=false \
   --certificate-identity "$ID" --certificate-oidc-issuer https://token.actions.githubusercontent.com
-cosign verify ghcr.io/gitdr-io/charts/gitdr:$VERSION \
+cosign verify ghcr.io/gitdr-io/charts/gitdr:$VERSION --new-bundle-format=false \
   --certificate-identity "$ID" --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 

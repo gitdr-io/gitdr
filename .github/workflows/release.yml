@@ -269,13 +269,16 @@ jobs:
 
       # slsaprovenance1, not slsaprovenance: the bare name means the v0.2 predicate and
       # rejects the v1 one the attest action emits.
+      #
+      # The image and the chart are signed in the legacy format. cosign 3.1.6 and later look for
+      # a bundle by default and find nothing, so `verify` says so explicitly.
       - name: Image — signature and provenance
         env:
           VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           ref="ghcr.io/gitdr-io/gitdr:${VERSION#v}"
-          cosign verify "$ref" \
+          cosign verify "$ref" --new-bundle-format=false \
             --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" > /dev/null
           cosign verify-attestation "$ref" --type slsaprovenance1 \
             --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" > /dev/null
@@ -286,7 +289,7 @@ jobs:
         run: |
           set -euo pipefail
           ref="ghcr.io/gitdr-io/charts/gitdr:${VERSION#v}"
-          cosign verify "$ref" \
+          cosign verify "$ref" --new-bundle-format=false \
             --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" > /dev/null
           cosign verify-attestation "$ref" --type slsaprovenance1 \
             --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" > /dev/null
