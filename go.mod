@@ -1,6 +1,6 @@
 module gitdr.io/gitdr
 
-go 1.26.11
+go 1.26.12
 
 require (
 	cloud.google.com/go/storage v1.71.1
