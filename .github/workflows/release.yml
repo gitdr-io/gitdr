@@ -21,7 +21,7 @@ jobs:
       # Allowlist built from audited runs. A new dependency that phones somewhere new fails
       # here, loudly, which is the point. Add the endpoint only after checking what it is.
       - name: Harden the runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -69,7 +69,7 @@ jobs:
         with:
           # v3 signs bundles by default and requires --bundle, which neither GoReleaser's sign-blob
           # config nor the verify job uses yet. 2.6 keeps the .sig and .pem files; renovate.json holds v3 back.
-          cosign-release: 'v2.6.5'
+          cosign-release: 'v2.6.6'
       - name: Install syft (SBOMs)
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
       - name: Log in to GHCR
@@ -124,7 +124,7 @@ jobs:
       artifact-metadata: write
     steps:
       - name: Harden the runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -152,7 +152,7 @@ jobs:
         with:
           # v3 signs bundles by default and requires --bundle, which neither GoReleaser's sign-blob
           # config nor the verify job uses yet. 2.6 keeps the .sig and .pem files; renovate.json holds v3 back.
-          cosign-release: 'v2.6.5'
+          cosign-release: 'v2.6.6'
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -207,7 +207,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Harden the runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
