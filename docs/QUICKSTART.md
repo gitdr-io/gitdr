@@ -1,6 +1,6 @@
 # Quickstart
 
-Zero to a verified, immutable backup of one repo, in about 10 minutes.
+From nothing to a verified, immutable backup of one repo.
 
 gitdr is a single static Linux binary that runs as a one-shot job. On macOS, run the
 container (`ghcr.io/gitdr-io/gitdr`).
@@ -172,6 +172,13 @@ Every run writes an ed25519-signed manifest. Make the keypair once.
 ```sh
 openssl genpkey -algorithm ed25519 -out manifest-signing.pem
 openssl pkey -in manifest-signing.pem -pubout -out manifest-public.pem
+```
+
+The `openssl` that comes with macOS cannot make this kind of key. Install the current one first:
+
+```sh
+brew install openssl
+export PATH="$(brew --prefix openssl)/bin:$PATH"
 ```
 
 Keep `manifest-signing.pem` secret and off the runner if you can. `verify` only needs the
