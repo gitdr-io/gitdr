@@ -75,6 +75,14 @@ func TestErrorCodeNamesTheFailure(t *testing.T) {
 			fmt.Errorf("%w: %w", dest.ErrNoCredentials, azidentity.NewCredentialUnavailableError("DefaultAzureCredential: failed to acquire a token"))), "no-credentials"},
 		{"an Azure credential the identity provider refused", fmt.Errorf("azure: read container immutability policy: %w",
 			fmt.Errorf("%w: %w", dest.ErrNoCredentials, &azidentity.AuthenticationFailedError{})), "no-credentials"},
+		// What STS answered is inside, and it is not the bucket's: AccessDenied here is a refused identity.
+		{"an identity AWS STS refused", sdk(fmt.Errorf("get identity: get credentials: %w",
+			&dest.IdentityRefusedError{Service: "STS", Code: "AccessDenied", Err: &smithy.GenericAPIError{Code: "AccessDenied"}})), "identity-refused"},
+		{"an answer from AWS STS that refuses nobody", sdk(fmt.Errorf("get identity: get credentials: %w",
+			fmt.Errorf("%w: %w", dest.ErrNoCredentials, &smithy.GenericAPIError{Code: "IDPCommunicationError"}))), "no-credentials"},
+		{"an answer from AWS STS cut off at the cap", sdk(fmt.Errorf("%w: %w", dest.ErrNoCredentials,
+			&smithy.DeserializationError{Err: dest.ErrResponseTooLarge})), "too-large"},
+		{"a run that ended while a token was asked for", get(fmt.Errorf("%w: %w", context.DeadlineExceeded, errors.New("no token"))), "timeout"},
 		{"anything nobody named", errors.New("something else"), "not-s3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,7 +96,7 @@ func TestErrorCodeNamesTheFailure(t *testing.T) {
 // Every code doctor gives on its own has words beside it, and the words carry the code, so the
 // detail and the code cannot say two different things.
 func TestEveryCodeHasItsWords(t *testing.T) {
-	for _, code := range []string{codeDNS, codeConnect, codeTLS, codeTimeout, codeTooLarge, codeNotS3, codeNoCredentials} {
+	for _, code := range []string{codeDNS, codeConnect, codeTLS, codeTimeout, codeTooLarge, codeNotS3, codeNoCredentials, codeIdentityRefused} {
 		if storeAnswered(code) {
 			t.Errorf("%s is counted as the store's own code", code)
 		}

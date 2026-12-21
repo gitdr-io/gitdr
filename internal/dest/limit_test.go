@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"gitdr.io/gitdr/internal/dest"
 )
@@ -74,6 +76,61 @@ func TestLimitBodyLeavesAShortAnswerAlone(t *testing.T) {
 	got, err := io.ReadAll(dest.LimitBody(io.NopCloser(strings.NewReader(strings.Repeat("z", mib+1))), mib))
 	if !errors.Is(err, dest.ErrResponseTooLarge) || len(got) != mib {
 		t.Errorf("cap+1 bytes: %d delivered, err %v", len(got), err)
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// A capped transport caps every body. An answer's own cap is met by whoever reads it, and an error's
+// by the request, since Google's library drops the reason an error's body stopped short.
+func TestLimitTransportCapsEveryBody(t *testing.T) {
+	broken := errors.New("the connection broke")
+	for _, tc := range []struct {
+		name            string
+		status          int
+		body            io.ReadCloser
+		request, reader error
+		read            int
+	}{
+		{"a short answer", 200, &answer{size: mib}, nil, nil, mib},
+		{"a long answer", 200, &answer{size: 64 * mib}, nil, dest.ErrResponseTooLarge, mib},
+		{"a short error", 403, &answer{size: mib}, nil, nil, mib},
+		{"a long error", 403, &answer{size: 64 * mib}, dest.ErrResponseTooLarge, nil, 0},
+		{"an error cut short", 503, io.NopCloser(iotest.ErrReader(broken)), broken, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := roundTrip(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Body: tc.body}, nil
+			})
+			resp, err := dest.LimitTransport(next, mib).RoundTrip(&http.Request{})
+			if !errors.Is(err, tc.request) {
+				t.Fatalf("RoundTrip = %v, want %v", err, tc.request)
+			}
+			if tc.request != nil {
+				if a, ok := tc.body.(*answer); ok && (!a.closed || a.taken > mib+1) {
+					t.Errorf("closed %v, %d bytes taken; want it closed after at most %d", a.closed, a.taken, mib+1)
+				}
+				return
+			}
+			got, err := io.Copy(io.Discard, resp.Body)
+			if !errors.Is(err, tc.reader) || got != int64(tc.read) {
+				t.Errorf("read %d bytes, %v; want %d, %v", got, err, tc.read, tc.reader)
+			}
+			if err := resp.Body.Close(); err != nil || !tc.body.(*answer).closed {
+				t.Errorf("close: %v, closed the answer: %v", err, tc.body.(*answer).closed)
+			}
+		})
+	}
+
+	failing := roundTrip(func(*http.Request) (*http.Response, error) { return nil, broken })
+	resp, err := dest.LimitTransport(failing, mib).RoundTrip(&http.Request{})
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, broken) {
+		t.Errorf("a failed request came back as %v", err)
 	}
 }
 

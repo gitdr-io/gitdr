@@ -201,6 +201,8 @@ type doctorEntry struct {
 	Code     *string `json:"code"`
 	Observed *string `json:"observed"`
 
+	IdentityCode *string `json:"identityCode"`
+
 	keys []string // every key the check carries, null ones included
 }
 
@@ -716,7 +718,7 @@ func TestDoctorDocumentIsV1(t *testing.T) {
 				want := []string{"detail", "name", "ok"}
 				switch c.Name {
 				case "worm":
-					want = []string{"code", "detail", "mode", "name", "ok", "verdict"}
+					want = []string{"code", "detail", "identityCode", "mode", "name", "ok", "verdict"}
 				case "retention":
 					want = []string{"detail", "name", "observed", "ok"}
 				}

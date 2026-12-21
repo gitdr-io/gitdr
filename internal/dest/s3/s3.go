@@ -23,6 +23,7 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithy "github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
 
 	"gitdr.io/gitdr/internal/dest"
 )
@@ -88,10 +89,15 @@ func New(ctx context.Context, opts Options, logger *slog.Logger) (*Backend, erro
 			return nil, fmt.Errorf("s3: %s %d is outside %d to %d bytes", name, v, MinPartSize, MaxPartSize)
 		}
 	}
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
+	// The clients of the credential chain take the option while the config loads, and it is gone
+	// again before the S3 client is made from it.
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region),
+		awsconfig.WithAPIOptions([]func(*middleware.Stack) error{capIdentityAnswers}))
 	if err != nil {
 		return nil, fmt.Errorf("s3: load aws config: %w", err)
 	}
+	cfg.APIOptions = nil
+	cfg.Credentials = markedCredentials{cfg.Credentials}
 	client := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
 		if opts.Endpoint != "" {
 			o.BaseEndpoint = aws.String(opts.Endpoint)
@@ -111,15 +117,15 @@ func New(ctx context.Context, opts Options, logger *slog.Logger) (*Backend, erro
 // VerifyWorm probes bucket Object Lock. A missing lock config, answered with S3's
 // ObjectLockConfigurationNotFoundError, is reported as not-locked once a listing shows the bucket
 // exists (so the operator can override). Any other refusal is an unknown verdict, Google's
-// ObjectLockConfigurationNotFound among them, and a failure that is no S3 answer at all is
-// returned as an error.
+// ObjectLockConfigurationNotFound among them, and a failure that is no S3 answer at all, a
+// credential that could not be got among those, is returned as an error.
 func (b *Backend) VerifyWorm(ctx context.Context) (dest.WormStatus, error) {
 	out, err := b.client.GetObjectLockConfiguration(ctx, &awss3.GetObjectLockConfigurationInput{
 		Bucket: aws.String(b.bucket),
 	}, answers("ObjectLockConfiguration"))
 	if err != nil {
-		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "ObjectLockConfigurationNotFoundError" {
+		api, answered := bucketsAnswer(err)
+		if answered && api.ErrorCode() == "ObjectLockConfigurationNotFoundError" {
 			// The store implements the call and said no. That negative is earned, and it is
 			// one of the most useful things this tool prints, once the bucket is known to exist.
 			return b.bucketHasNoLock(ctx)
@@ -140,8 +146,7 @@ func (b *Backend) VerifyWorm(ctx context.Context) (dest.WormStatus, error) {
 		 * Details shaped, since a store chooses it; the whole error goes in Refusal, for a log.
 		 * NoSuchBucket, AWS's answer about a bucket that is not there, is marked as such.
 		 */
-		var api smithy.APIError
-		if errors.As(err, &api) {
+		if answered {
 			return dest.WormStatus{
 				Verdict: dest.VerdictUnknown,
 				Details: fmt.Sprintf("could not verify immutability: the bucket answered %s", dest.ShapedCode(api.ErrorCode())),
@@ -185,8 +190,7 @@ func (b *Backend) bucketHasNoLock(ctx context.Context) (dest.WormStatus, error) 
 			Details: "bucket has no Object Lock configuration",
 		}, nil
 	}
-	var api smithy.APIError
-	if errors.As(err, &api) {
+	if api, ok := bucketsAnswer(err); ok {
 		return dest.WormStatus{
 			Verdict: dest.VerdictUnknown,
 			Details: fmt.Sprintf("could not verify immutability: the bucket answered %s", dest.ShapedCode(api.ErrorCode())),

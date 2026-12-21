@@ -28,10 +28,11 @@ type Options struct {
 
 // Backend is a create-only GCS Destination.
 type Backend struct {
-	client *storage.Client
-	bucket *storage.BucketHandle
-	name   string
-	logger *slog.Logger
+	client   *storage.Client
+	bucket   *storage.BucketHandle
+	name     string
+	endpoint string // Options.Endpoint, for LimitResponses to make the client again
+	logger   *slog.Logger
 }
 
 var _ dest.Destination = (*Backend)(nil)
@@ -41,15 +42,22 @@ func New(ctx context.Context, opts Options, logger *slog.Logger) (*Backend, erro
 	if strings.TrimSpace(opts.Bucket) == "" {
 		return nil, errors.New("gcs: bucket is required")
 	}
-	var clientOpts []option.ClientOption
-	if opts.Endpoint != "" {
-		clientOpts = append(clientOpts, option.WithEndpoint(opts.Endpoint), option.WithoutAuthentication())
-	}
-	client, err := storage.NewClient(ctx, clientOpts...)
+	client, err := storage.NewClient(ctx, clientOptions(opts.Endpoint)...)
 	if err != nil {
 		return nil, fmt.Errorf("gcs: new client: %w", err)
 	}
-	return newBackend(client, opts.Bucket, logger), nil
+	b := newBackend(client, opts.Bucket, logger)
+	b.endpoint = opts.Endpoint
+	return b, nil
+}
+
+// clientOptions are what the library's client is made with: nothing for Cloud Storage itself, so that
+// it finds its credentials by its own default chain, and an endpoint without authentication otherwise.
+func clientOptions(endpoint string) []option.ClientOption {
+	if endpoint == "" {
+		return nil
+	}
+	return []option.ClientOption{option.WithEndpoint(endpoint), option.WithoutAuthentication()}
 }
 
 func newBackend(client *storage.Client, bucket string, logger *slog.Logger) *Backend {

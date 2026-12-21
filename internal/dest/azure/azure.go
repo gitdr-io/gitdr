@@ -11,11 +11,13 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/storage/armstorage/v4"
@@ -52,6 +54,10 @@ type Backend struct {
 	container string
 	logger    *slog.Logger
 
+	// again builds the same backend over another transport, for LimitResponses. A function and not the
+	// options themselves, which can hold a connection string.
+	again func(transport policy.Transporter) (*Backend, error)
+
 	// The reads the immutability checks make, each narrowed to the one call it needs. The SDK
 	// clients behind them can delete a container, clear a legal hold and shorten an unlocked
 	// policy. These fields can do none of that, and declaring them this way is what makes it so.
@@ -86,6 +92,12 @@ var _ dest.Destination = (*Backend)(nil)
 
 // New builds an Azure Blob backend.
 func New(_ context.Context, opts Options, logger *slog.Logger) (*Backend, error) {
+	return build(opts, logger, nil)
+}
+
+// build is New, with every SDK client sending through transport, or through the SDK's own when it is
+// nil.
+func build(opts Options, logger *slog.Logger, transport policy.Transporter) (*Backend, error) {
 	if strings.TrimSpace(opts.Container) == "" {
 		return nil, errors.New("azure: container is required")
 	}
@@ -101,9 +113,16 @@ func New(_ context.Context, opts Options, logger *slog.Logger) (*Backend, error)
 	if logger == nil {
 		logger = slog.Default()
 	}
+	sdk := azcore.ClientOptions{Transport: transport}
 	var cred azcore.TokenCredential
 	if opts.ConnectionString == "" || readPolicy {
-		c, err := azidentity.NewDefaultAzureCredential(nil)
+		identity := sdk
+		if os.Getenv("IDENTITY_SERVER_THUMBPRINT") != "" {
+			// A managed identity on Service Fabric. The SDK pins the node's certificate on a transport it
+			// has to be able to copy, and refuses any but a plain one.
+			identity.Transport = nil
+		}
+		c, err := azidentity.NewDefaultAzureCredential(&azidentity.DefaultAzureCredentialOptions{ClientOptions: identity})
 		if err != nil {
 			return nil, fmt.Errorf("azure: default credential: %w", err)
 		}
@@ -112,7 +131,7 @@ func New(_ context.Context, opts Options, logger *slog.Logger) (*Backend, error)
 	var client *azblob.Client
 	var err error
 	if opts.ConnectionString != "" {
-		client, err = azblob.NewClientFromConnectionString(opts.ConnectionString, nil)
+		client, err = azblob.NewClientFromConnectionString(opts.ConnectionString, &azblob.ClientOptions{ClientOptions: sdk})
 	} else {
 		serviceURL := opts.Endpoint
 		if serviceURL == "" {
@@ -121,7 +140,7 @@ func New(_ context.Context, opts Options, logger *slog.Logger) (*Backend, error)
 			}
 			serviceURL = fmt.Sprintf("https://%s.blob.core.windows.net/", opts.Account)
 		}
-		client, err = azblob.NewClient(serviceURL, cred, nil)
+		client, err = azblob.NewClient(serviceURL, cred, &azblob.ClientOptions{ClientOptions: sdk})
 	}
 	if err != nil {
 		return nil, fmt.Errorf("azure: new client: %w", err)
@@ -134,6 +153,9 @@ func New(_ context.Context, opts Options, logger *slog.Logger) (*Backend, error)
 		props:         client.ServiceClient().NewContainerClient(opts.Container),
 		account:       opts.Account,
 		resourceGroup: opts.ResourceGroup,
+		again: func(transport policy.Transporter) (*Backend, error) {
+			return build(opts, logger, transport)
+		},
 	}
 	b.blobs = func(ctx context.Context, key string) (blob.GetPropertiesResponse, error) {
 		return client.ServiceClient().NewContainerClient(opts.Container).NewBlobClient(key).GetProperties(ctx, nil)
@@ -147,32 +169,13 @@ func New(_ context.Context, opts Options, logger *slog.Logger) (*Backend, error)
 		if !namesAccount(client.URL(), opts.Account) {
 			return nil, fmt.Errorf("azure: the blob endpoint is not account %q's own in Azure's public cloud, where the immutability policy would be read", opts.Account)
 		}
-		rm, err := armstorage.NewBlobContainersClient(opts.SubscriptionID, cred, nil)
+		rm, err := armstorage.NewBlobContainersClient(opts.SubscriptionID, cred, &arm.ClientOptions{ClientOptions: sdk})
 		if err != nil {
 			return nil, fmt.Errorf("azure: resource manager client: %w", err)
 		}
 		b.resource = rm
 	}
 	return b, nil
-}
-
-// markedCredential is the SDK's default credential chain, used as it is, with a token it could not
-// get marked dest.ErrNoCredentials. The chain answers with CredentialUnavailableError when it found
-// nothing to use and AuthenticationFailedError when what it found was refused; the first is not an
-// exported type, and either way no request reached the store, which a caller has to be able to
-// tell from the store's answer. A token asked for after the run's own deadline is that deadline's.
-type markedCredential struct{ azcore.TokenCredential }
-
-func (c markedCredential) GetToken(ctx context.Context, opts policy.TokenRequestOptions) (azcore.AccessToken, error) {
-	tok, err := c.TokenCredential.GetToken(ctx, opts)
-	if err != nil {
-		mark := dest.ErrNoCredentials
-		if ctx.Err() != nil {
-			mark = ctx.Err()
-		}
-		err = fmt.Errorf("%w: %w", mark, err)
-	}
-	return tok, err
 }
 
 // VerifyWorm says immutable only for a container whose time-based retention policy Resource

@@ -1346,7 +1346,7 @@ field that is absent is not the same as one that is null.
   "checks": [
     { "name": "config", "ok": true, "detail": "valid" },
     { "name": "worm", "ok": true, "detail": "immutable, Object Lock enabled; default retention COMPLIANCE",
-      "verdict": "immutable", "mode": "COMPLIANCE", "code": null },
+      "verdict": "immutable", "mode": "COMPLIANCE", "code": null, "identityCode": null },
     { "name": "retention", "ok": true, "detail": "an object here is held until 2026-11-02T12:00:00Z",
       "observed": "present" }
   ]
@@ -1355,8 +1355,8 @@ field that is absent is not the same as one that is null.
 
 `ok` and the exit code mean what they meant before v1. `ok` is false, and the exit code 1, when a
 check failed, and a check fails only on what would fail a backup. So a bucket that locks nothing
-passes unless `worm.require` is set, and a bucket that does not exist fails. **To learn what a
-bucket locks, read `verdict`, never `ok`.**
+passes unless `worm.require` is set, and a bucket that does not exist fails, as does an identity
+the cloud refused. **To learn what a bucket locks, read `verdict`, never `ok`.**
 
 A reader finds a check by its `name`: `git`, `git-lfs`, `config`, `encryption key` when encryption
 is on, `source` or `source auth`, `destination` when the destination could not be set up, `worm`
@@ -1365,14 +1365,15 @@ that cannot be set up ends it at `destination`. Either way there is no `worm` ch
 verdict to read.
 
 Every check has `name`, `ok` and `detail`. `detail` is a sentence gitdr wrote, for a person, and
-nothing should parse it. The `worm` check always has three fields more, each `null` when there is
+nothing should parse it. The `worm` check always has four fields more, each `null` when there is
 nothing to say.
 
 | field | values |
 |---|---|
 | `verdict` | `immutable`, `not-immutable` or `unknown`, meaning what `destination.wormVerdict` means in the manifest (v4 above). `null` when the check ended in an error instead of an answer, and then `code` says which |
 | `mode` | `COMPLIANCE` or `GOVERNANCE` for an S3 bucket's default retention, `RETENTION` for a Cloud Storage retention policy, `IMMUTABILITY` for an Azure container policy. `null` when there is none, or the store named a mode gitdr does not know |
-| `code` | `null` when the store answered the question. Otherwise the store's own error code (S3's `Code`, Azure's error code, the reason in a Cloud Storage error) if it matches `^[A-Za-z][A-Za-z0-9.]{0,63}$`, `unnamed` if the store's code does not, or one of the seven below for a failure that carries no code |
+| `code` | `null` when the store answered the question. Otherwise the store's own error code (S3's `Code`, Azure's error code, the reason in a Cloud Storage error) if it matches `^[A-Za-z][A-Za-z0-9.]{0,63}$`, `unnamed` if the store's code does not, or one of the eight below for a failure that carries no code |
+| `identityCode` | the identity service's own code when `code` is `identity-refused`, one of those listed below. `null` otherwise |
 
 | code | the failure |
 |---|---|
@@ -1382,7 +1383,8 @@ nothing to say.
 | `timeout` | no answer in time, or the run was stopped before one came |
 | `too-large` | an answer ran past 1 MiB, the most doctor reads of one |
 | `not-s3` | an answer that is not the storage API's, such as a web page, an empty body, another call's document or a body that does not parse, or a failure none of the other codes names |
-| `no-credentials` | no credential could be obtained, so nothing reached the store. On Azure, the SDK's default credential chain found none (`CredentialUnavailableError`) or the identity provider refused the one it found (`AuthenticationFailedError`); what it tried goes to stderr. *Added 2026-10-04: it read `not-s3`* |
+| `no-credentials` | no credential could be obtained, so nothing reached the store. The SDK's default credential chain found none, or could not turn what it found into one: a token file that is not there, or an identity service that could not be reached or gave an answer that is not a refusal. What it tried goes to stderr. On Cloud Storage a chain that finds nothing ends the document at `destination` instead, because its client cannot be made without a credential. *Added 2026-10-04 for Azure, which read `not-s3`. Changed 2026-12-22, see below* |
+| `identity-refused` | an identity service answered and refused the identity gitdr runs as, so nothing reached the store. `identityCode` says how. *Added 2026-12-22* |
 
 `unknown` with a code is a store that declined the question. That covers `AccessDenied` and
 `NotImplemented`, and codes that say the key, the bucket name or the region is wrong, such as
@@ -1401,6 +1403,32 @@ of `gitdr.doctor/v1` are unchanged.* It takes a credential that can see the buck
 (§4): a Cloudflare R2 token scoped to buckets answers `AccessDenied` instead, and the check reads
 `unknown` with that code and passes unless `worm.require` is set.
 
+An identity the cloud refused fails the `worm` check too, with or without `worm.require`: `ok` is
+false, `verdict` is `null`, `code` is `identity-refused`, and doctor exits 1. The service that
+exchanges an identity for a credential said no, so no request reached the bucket, and that identity
+could write nothing either. `AccessDenied` in `identityCode` is the identity service's word, and
+`AccessDenied` in `code` is the bucket's. These codes are refusals, and no other is:
+
+| who refused | `identityCode` |
+|---|---|
+| AWS STS, or the STS of a store set with `AWS_ENDPOINT_URL_STS` | `AccessDenied`, `AccessDeniedException`, `ExpiredToken`, `ExpiredTokenException`, `IDPRejectedClaim`, `InvalidClientTokenId`, `InvalidIdentityToken`, `SignatureDoesNotMatch`, `UnrecognizedClientException` |
+| Google's token services | `invalid_client`, `invalid_grant`, `invalid_target`, `unauthorized_client`, and from IAM, for a service account, `PERMISSION_DENIED` and `UNAUTHENTICATED` |
+| Microsoft Entra | `AADSTS53003`, `AADSTS70002`, `AADSTS70021`, `AADSTS70025`, `AADSTS700016`, `AADSTS700024`, `AADSTS700027`, `AADSTS700211`, `AADSTS700212`, `AADSTS700213`, `AADSTS700223`, `AADSTS700238`, `AADSTS7000112`, `AADSTS7000215`, `AADSTS7000222` |
+
+Any other answer from an identity service is `no-credentials`: a rate limit, a server's error, a
+proxy's page, a code that is not listed. MinIO's STS is such a case. It answers
+`InvalidParameterValue` to a token it turns down, to a role it does not have and to a request that
+is wrong, so there a refused identity reads `no-credentials`. `InvalidIdentityToken` and
+`invalid_grant` are also what AWS and Google answer when they could not fetch the keys of the
+token's issuer, so they do not show that the bucket's owner refused this identity.
+
+*Added 2026-12-22: `identityCode` and `identity-refused`. Every key and code there was is still
+there.* Up to v0.1.27 a refused identity passed the check unless `worm.require` was set. On S3 it
+read `unknown` with STS's code, as if the bucket had answered, on Cloud Storage `not-s3`, and on
+Azure `no-credentials`. A credential that could not be obtained for any other reason reads
+`no-credentials` on S3 and Cloud Storage too now, where it read `not-s3`, a network code or STS's
+code, and it passes the check unless `worm.require` is set, as before.
+
 The `retention` check is there when the `worm` check says `immutable` and the destination can be
 asked. It has `observed`.
 
@@ -1415,13 +1443,17 @@ asked. It has `observed`.
 What doctor guarantees about its reads and writes:
 
 - **No text the store wrote reaches stdout**, in either output, except a `code` of the shape above.
-  That shape can name a condition and carry nothing else. The store's own error goes to stderr,
-  with the log.
+  That shape can name a condition and carry nothing else. No text an identity service wrote reaches
+  stdout either: an `identityCode` is only ever one from the list above. The whole error goes to
+  stderr, with the log.
 - **Reads are bounded.** The object comes from one page of the listing, one key long, and doctor
-  never asks for a second page. On S3 each answer is capped at 1 MiB, error answers included, and
-  past the cap the check ends with `too-large`. Cloud Storage and Azure answers are not capped
-  yet, and the Cloud Storage library asks again past a page that came back empty with a
-  continuation, which gitdr cannot stop.
+  never asks for a second page. Each answer from the store is capped at 1 MiB, error answers
+  included, and past the cap the check ends with `too-large`. An identity service's answer is
+  capped at 1 MiB as well, and past it the check ends with `too-large` on S3 and `no-credentials`
+  on Cloud Storage and Azure. The exceptions are Google's metadata server and the identity endpoint
+  of a Service Fabric node, which answer from the host gitdr runs on and are not capped. The Cloud
+  Storage library asks again past a page that came back empty with a continuation, which gitdr
+  cannot stop. *Changed 2026-12-22: up to v0.1.27 only the answers of an S3 store were capped.*
 - **Nothing is written.** No probe object and no canary. On a compliance-locked bucket either would
   be undeletable for the whole retention window.
 

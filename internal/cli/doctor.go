@@ -13,6 +13,8 @@ import (
 
 	"gitdr.io/gitdr/internal/config"
 	"gitdr.io/gitdr/internal/dest"
+	azurebackend "gitdr.io/gitdr/internal/dest/azure"
+	gcsbackend "gitdr.io/gitdr/internal/dest/gcs"
 	s3backend "gitdr.io/gitdr/internal/dest/s3"
 	"gitdr.io/gitdr/internal/source"
 )
@@ -20,7 +22,7 @@ import (
 // doctorSchema names the document `doctor --output json` prints. SPEC §11, gitdr.doctor/v1.
 const doctorSchema = "gitdr.doctor/v1"
 
-// doctorResponseLimit is the most doctor reads of any one answer from an S3 store. failure() says
+// doctorResponseLimit is the most doctor reads of any one answer from a store. failure() says
 // "1 MiB" in words, so the two change together.
 const doctorResponseLimit = 1 << 20
 
@@ -34,7 +36,7 @@ type checkResult struct {
 	OK     bool   `json:"ok"`
 	Detail string `json:"detail"`
 
-	// The worm check's answer as data, on that check alone. Its three fields are always there on
+	// The worm check's answer as data, on that check alone. Its four fields are always there on
 	// it, null when there is nothing to report, and absent from every other check.
 	*WormAnswer
 	// Observed is the retention check's answer as data, on that check alone: present, lapsed,
@@ -53,6 +55,9 @@ type WormAnswer struct {
 	// Code says why the store did not answer the question: its own error code, shaped, or one of
 	// the codes errorCode gives a failure that never reached it. Nil when it answered.
 	Code *string `json:"code"`
+	// IdentityCode is the identity service's own code for a refusal, from the backend's fixed list
+	// of them, when Code is identity-refused. Nil otherwise.
+	IdentityCode *string `json:"identityCode"`
 }
 
 // What the retention check's observed field holds. gitdr.doctor/v1.
@@ -177,16 +182,24 @@ func doctorScope(fs *flag.FlagSet, only string) (destOnly bool, err error) {
 	}
 }
 
-// doctorDest builds the destination the way every command does, then caps each answer it reads
-// from an S3 store at doctorResponseLimit. doctor is what gets pointed at an endpoint nobody has
-// checked yet, and the SDK otherwise reads all of an answer, however long it is.
+// doctorDest builds the destination the way every command does, then caps each answer it reads at
+// doctorResponseLimit. doctor is what gets pointed at an endpoint nobody has checked yet, and an SDK
+// otherwise reads all of an answer, however long it is.
 func doctorDest(ctx context.Context, cfg *config.Config, log *slog.Logger) (dest.Destination, error) {
 	dst, err := buildDest(ctx, cfg, log)
 	if err != nil {
 		return nil, err
 	}
-	if b, ok := dst.(*s3backend.Backend); ok {
+	switch b := dst.(type) {
+	case *s3backend.Backend:
 		b.LimitResponses(doctorResponseLimit)
+	case *gcsbackend.Backend:
+		err = b.LimitResponses(ctx, doctorResponseLimit)
+	case *azurebackend.Backend:
+		err = b.LimitResponses(doctorResponseLimit)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return dst, nil
 }
@@ -233,6 +246,14 @@ func checkWorm(ctx context.Context, dst dest.Destination, require bool, log *slo
 		log.Warn("doctor: could not verify the destination's immutability", "code", code, "err", err)
 		c.OK, c.Code = !require, &code
 		c.Detail = "could not verify immutability: " + failure(code)
+		// Not a WORM question: an identity the cloud refused can write nothing either, so the check
+		// fails, worm.require or not, as a check fails on what would fail a backup.
+		var refused *dest.IdentityRefusedError
+		if code == codeIdentityRefused && errors.As(err, &refused) {
+			c.OK, c.IdentityCode = false, &refused.Code
+			c.Detail = fmt.Sprintf("could not verify immutability: %s refused this identity with %s, so nothing reached the store (%s)",
+				refused.Service, refused.Code, code)
+		}
 		return c, dest.WormStatus{}
 	}
 

@@ -29,8 +29,11 @@ const (
 	codeTooLarge = "too-large" // an answer ran past doctorResponseLimit
 	codeNotS3    = "not-s3"    // an answer that is not the storage API's, or a failure none of these names
 	// codeNoCredentials is a credential the SDK's default chain could not get, so no request was
-	// sent. Azure's chain says so in a way gitdr can tell (dest.ErrNoCredentials).
+	// sent (dest.ErrNoCredentials).
 	codeNoCredentials = "no-credentials"
+	// codeIdentityRefused is a credential the cloud's identity service would not give, because it
+	// turned the identity down (dest.IdentityRefusedError). No request was sent here either.
+	codeIdentityRefused = "identity-refused"
 
 	// codeConfig is on the config check alone: the config could not be read or parsed.
 	codeConfig = "config"
@@ -40,8 +43,9 @@ const (
 // error code when it answered with one, through dest.ShapedCode, or one of the codes above.
 //
 // The order matters. A capped answer comes first, since what it cut short could have held
-// anything, and then an answer that was not the storage API's. A credential that could not be got
-// comes next: nothing was sent, so nothing after it applies. The store's code comes before the
+// anything, and then an answer that was not the storage API's. A credential that was refused or could
+// not be got comes next: nothing was sent, so nothing after it applies, and what refused it can have
+// answered with an API error of its own, which is not the store's. The store's code comes before the
 // network's words, since an answer is the better fact. A context ending comes before the network
 // as well, since a dial or a lookup cut short by it reports itself as their own failure.
 func errorCode(err error) string {
@@ -50,6 +54,10 @@ func errorCode(err error) string {
 	}
 	if errors.Is(err, dest.ErrNotStorageAPI) {
 		return codeNotS3
+	}
+	var refused *dest.IdentityRefusedError
+	if errors.As(err, &refused) {
+		return codeIdentityRefused
 	}
 	if errors.Is(err, dest.ErrNoCredentials) {
 		return codeNoCredentials
@@ -135,7 +143,7 @@ func isTLS(err error) bool {
 // never reached it.
 func storeAnswered(code string) bool {
 	switch code {
-	case codeDNS, codeConnect, codeTLS, codeTimeout, codeTooLarge, codeNotS3, codeNoCredentials:
+	case codeDNS, codeConnect, codeTLS, codeTimeout, codeTooLarge, codeNotS3, codeNoCredentials, codeIdentityRefused:
 		return false
 	}
 	return true
@@ -159,6 +167,8 @@ func failure(code string) string {
 		return "the endpoint did not answer as the storage API does (not-s3)"
 	case codeNoCredentials:
 		return "no credential could be obtained, so nothing reached the store (no-credentials)"
+	case codeIdentityRefused:
+		return "the cloud refused this identity, so nothing reached the store (identity-refused)"
 	}
 	return "the store answered " + code
 }
