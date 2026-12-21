@@ -321,8 +321,8 @@ MinIO integration test exercises this path).
 | Cloudflare R2 | `https://<account>.r2.cloudflarestorage.com` | ❌ | bucket locks, not Object Lock; gitdr cannot read them and reports unknown |
 
 Providers not in this list work too, but verify their Object Lock support before you rely
-on WORM. Credentials are static keys via the standard `AWS_*` env (the SDK default chain).
-Scope them create/put-only.
+on WORM. Credentials are static keys via the standard `AWS_*` env (the SDK default chain), or on
+MinIO a web identity (§5). Scope them create/put-only.
 
 Google Cloud Storage answers the S3 API at `https://storage.googleapis.com`, with an HMAC key as
 the static key. There `GetObjectLockConfiguration` reports Object Retention Lock and nothing else.
@@ -378,10 +378,27 @@ only for S3-compatible providers. Scope every credential create/put-only.
 | AWS S3 | IAM access key/secret (+ session token) | EC2 instance profile, EKS IRSA / Pod Identity, AssumeRole/STS, SSO |
 | GCS | SA JSON key | Workload Identity Federation, GKE WI, metadata server |
 | Azure Blob | account key / SAS | Entra ID with Managed Identity / workload identity / service principal |
-| Wasabi / B2 / MinIO / IDrive | access keys only | none |
+| MinIO | access key/secret | web identity, through MinIO's own STS, see below |
+| Wasabi / B2 / IDrive | access keys only | none |
 
 Confirming an Azure lock needs the keyless path: Resource Manager does not accept an account key
 or a SAS. See §4, Azure.
+
+An identity token may reach the SDK as a file, as `source.github.tokenPath` already takes GitHub's.
+The SDK reads the file itself, by its own settings, and exchanges the token for a credential that
+expires. The settings are `AWS_WEB_IDENTITY_TOKEN_FILE`, `AZURE_FEDERATED_TOKEN_FILE`, and the file
+that a Google credential configuration names. git runs as gitdr's user and can read that file too,
+so this is for a token that lasts an hour at most and opens one destination, to create-only writes.
+A key that does not expire goes in the environment (`THREAT-MODEL.md`, T9). *Added 2026-12-22.
+gitdr has no new setting for it.*
+
+MinIO exchanges a web identity itself, at the address it serves. Set `AWS_ENDPOINT_URL_STS` to that
+address, `AWS_WEB_IDENTITY_TOKEN_FILE` to the token's file, and `AWS_ROLE_ARN` to the ARN that MinIO
+prints when it starts with an OpenID provider that has a role policy. The AWS SDK does not work
+without an ARN, so the provider has to be one with a role policy. Every token the provider accepts
+gets that policy, so give its statements a condition on `jwt:sub`, the one identity the bucket is
+for. *Added 2026-12-22. A backup, its verification and a restore ran this way on MinIO
+RELEASE.2026-09-22T19-25-18Z.*
 
 ## 6. Security by design
 

@@ -173,7 +173,7 @@ The headline scenarios, resolved by the controls above.
 | T6 | Confidentiality vs the storage provider | M | M | Med | Client-side envelope encryption |
 | T7 | Retention expiry leaves data deletable | M | M | Med | Retention at or above RPO, lifecycle policy |
 | T8 | Signing-key or KEK compromise | L | H | Med | Keys off-runner (KMS/HSM), scoped, rotated, stored apart from backups |
-| T9 | A git or git-lfs flaw, reached through repository content, reads the run's secrets | M | H | Med | Allowlisted git environment, gitdr non-dumpable (0711 binary plus prctl), keys in env not files, an empty `HOME` per run |
+| T9 | A git or git-lfs flaw, reached through repository content, reads the run's secrets | M | H | Med | Allowlisted git environment, gitdr non-dumpable (0711 binary plus prctl), keys in env not files (a short-lived token for one destination may be a file, §8), an empty `HOME` per run |
 
 ## 8. Residual risks and operator responsibilities
 
@@ -192,7 +192,12 @@ The High risks drop to Low only if the operator holds up their side.
 - Verify release signatures before you deploy.
 - Give gitdr its keys in the environment, not as files: git runs as gitdr's user and can read
   any file that user can. Install the binary owned by root with mode 0711, as the image does, and
-  keep the secrets file on a VM root's (`deploy/README.md`).
+  keep the secrets file on a VM root's (`deploy/README.md`). The exception is an identity token that
+  a cloud's SDK reads from a file (`SPEC.md` §5), as `source.github.tokenPath` is for GitHub's. A git
+  that reads the file can exchange the token too, and holds that identity until the credential it
+  gets expires. So let the token last an hour at most and open one destination, to create-only
+  writes. Such a git can then add objects there and read what the identity may read, and it can
+  delete nothing. *Added 2026-12-22.*
 - Give each run an empty `HOME` of its own, and keep git's configuration in a root-owned
   `/etc/gitconfig`.
 
