@@ -61,6 +61,8 @@ type gitHTTPServer struct {
 	// lfsSays is what the batch answers for an object, by id, whatever the server holds: an error
 	// with this code, noWord, or a download that then answers downloadFails - code.
 	lfsSays map[string]int
+	// lfsSends answers the download of an object, by id, instead of the server's own file.
+	lfsSends map[string]http.HandlerFunc
 	// lfsAsked is the ids of every LFS batch the server answered, sorted, in the order they came.
 	lfsAsked [][]string
 	// onLFSBatch runs before the nth LFS batch is answered, with the server's lock held.
@@ -125,6 +127,13 @@ func newGitHTTPServer(t *testing.T, root, lfsObjects string) *gitHTTPServer {
 				w.WriteHeader(downloadFails - says)
 				return
 			}
+			s.mu.Lock()
+			send := s.lfsSends[path.Base(r.URL.Path)]
+			s.mu.Unlock()
+			if send != nil {
+				send(w, r)
+				return
+			}
 			http.ServeFile(w, r, s.objectPath(path.Base(r.URL.Path)))
 		default:
 			files.ServeHTTP(w, r)
@@ -148,6 +157,16 @@ func (s *gitHTTPServer) saysOf(oid string) (int, bool) {
 	defer s.mu.Unlock()
 	says, ok := s.lfsSays[oid]
 	return says, ok
+}
+
+// sends makes the server have the object oid, and answer its download with send.
+func (s *gitHTTPServer) sends(oid string, send http.HandlerFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lfsSends == nil {
+		s.lfsSends = map[string]http.HandlerFunc{}
+	}
+	s.lfsSends[oid] = send
 }
 
 // lfsBatch answers a download batch with a URL on this server for each object it has. One it does
@@ -198,7 +217,10 @@ func (s *gitHTTPServer) lfsBatch(w http.ResponseWriter, r *http.Request) {
 			})
 			continue
 		}
-		if _, err := os.Stat(s.objectPath(o.OID)); err != nil && !told {
+		s.mu.Lock()
+		_, has := s.lfsSends[o.OID]
+		s.mu.Unlock()
+		if _, err := os.Stat(s.objectPath(o.OID)); err != nil && !told && !has {
 			resp.Objects = append(resp.Objects, object{
 				OID: o.OID, Size: o.Size, Error: &objectError{Code: http.StatusNotFound, Message: "Object does not exist"},
 			})

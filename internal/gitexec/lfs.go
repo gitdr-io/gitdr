@@ -11,7 +11,10 @@ import (
 	"net/url"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // LFSObject is a git-lfs object as a pointer names it.
@@ -149,9 +152,9 @@ func isLFSOID(s string) bool {
 
 // LFSFetchAll downloads every LFS object referenced by any ref into repoDir, reusing the clone's
 // host-scoped auth. When git-lfs came to its end without some of them the error is an
-// *LFSFetchError.
+// *LFSFetchError, and when it was stopped at opts.MaxLFSBytes a *TooLargeError.
 func (g *Git) LFSFetchAll(ctx context.Context, repoDir, repoURL string, opts Options) error {
-	return g.lfsFetch(ctx, repoDir, lfsAuth(repoURL, opts))
+	return g.lfsFetch(ctx, repoDir, lfsAuth(repoURL, opts), opts.MaxLFSBytes)
 }
 
 func lfsAuth(repoURL string, opts Options) []gitConfig {
@@ -200,15 +203,19 @@ func (e *LFSFetchError) SaidMissing(objs []LFSObject) bool {
 // Both read the same from git-lfs 3.3.0 to 3.8.1, the locale is not passed on (commandEnv), and a
 // version that worded them otherwise would leave every object unexplained, which fails the
 // repository.
-func (g *Git) lfsFetch(ctx context.Context, repoDir string, cfg []gitConfig) error {
+func (g *Git) lfsFetch(ctx context.Context, repoDir string, cfg []gitConfig, most int64) error {
 	args := []string{"lfs", "fetch", "--all"}
 	cmd := g.command(ctx, repoDir, cfg, []string{"GIT_TERMINAL_PROMPT=0", "GIT_LFS_SKIP_SMUDGE=1"}, args)
 	said, stderr := &lfsSaid{missing: map[string]bool{}}, &stderrTail{max: stderrKept}
 	cmd.Stderr = io.MultiWriter(said, stderr)
 	g.logger.Debug("git", "args", args, "dir", repoDir)
-	err := cmd.Run()
-	if err == nil {
+	err := runWithin(cmd, repoDir, most)
+	var stopped *TooLargeError
+	switch {
+	case err == nil:
 		return nil
+	case errors.As(err, &stopped):
+		return fmt.Errorf("git %s: %w", args[0], err)
 	}
 
 	// The last line comes from what was kept and not from text, which ends in a note of its own when
@@ -229,6 +236,65 @@ func (g *Git) lfsFetch(ctx context.Context, repoDir string, cfg []gitConfig) err
 		missing: said.missing,
 		err:     fmt.Errorf("git %s: %w: %s", args[0], err, strings.ReplaceAll(text, server, shown)),
 	}
+}
+
+// runWithin runs cmd, which fetches LFS objects into repoDir, and stops it with a *TooLargeError once
+// the objects there take more than most bytes. Zero is no limit.
+//
+// No limit of the kernel's adds files together, so they are counted, once a second, or as often as
+// counting them allows. This is not the first check. A backup holds the sizes in the pointers to the
+// limit before it fetches anything. But an object can be larger than its pointer says, and a server
+// that goes by the id alone sends all of it.
+func runWithin(cmd *exec.Cmd, repoDir string, most int64) error {
+	if most <= 0 {
+		return cmd.Run()
+	}
+	// git starts git-lfs, and a git that is killed leaves it running, and writing. In a group of
+	// their own both can be stopped.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- cmd.Wait() }()
+	for wait := lfsCountEvery; ; {
+		select {
+		case err := <-ended:
+			// git-lfs has written since the last count.
+			if wrote, cerr := lfsUse(repoDir); cerr != nil {
+				return errors.Join(err, cerr)
+			} else if wrote > most {
+				return &TooLargeError{Wrote: wrote, Most: most}
+			}
+			return err
+		case <-time.After(wait):
+		}
+		began := time.Now()
+		if wrote, err := lfsUse(repoDir); err == nil && wrote > most {
+			_ = cmd.Cancel()
+			<-ended
+			return &TooLargeError{Wrote: wrote, Most: most}
+		}
+		wait = max(lfsCountEvery, time.Since(began))
+	}
+}
+
+// lfsCountEvery is how often the objects of a fetch with a limit are counted.
+const lfsCountEvery = time.Second
+
+// lfsUse is DiskUse of the LFS objects in repoDir, whole and in part.
+func lfsUse(repoDir string) (int64, error) {
+	// The whole ones first. One that is completed meanwhile moves to them from the rest, and is then
+	// missed until the next count, where the other order could count it twice.
+	store := filepath.Join(repoDir, "lfs")
+	objects := filepath.Join(store, "objects")
+	whole, err := diskUse(objects, "")
+	if err != nil {
+		return 0, err
+	}
+	rest, err := diskUse(store, objects)
+	return whole + rest, err
 }
 
 // withoutCredential is an address as an error may show it: no user, no password and no query.
@@ -320,7 +386,7 @@ func (g *Git) LFSAsk(ctx context.Context, repoURL string, objs []LFSObject, opts
 	if err := g.pipe(ctx, dir, &commit, nil, "fast-import", "--quiet"); err != nil {
 		return fmt.Errorf("scratch repo: %w", err)
 	}
-	return g.lfsFetch(ctx, dir, append(lfsAuth(repoURL, opts), gitConfig{key: "remote.origin.url", value: repoURL}))
+	return g.lfsFetch(ctx, dir, append(lfsAuth(repoURL, opts), gitConfig{key: "remote.origin.url", value: repoURL}), opts.MaxLFSBytes)
 }
 
 // LFSNamedIn returns the objects of objs that a pointer in the history of these commits names. A

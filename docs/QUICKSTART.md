@@ -209,6 +209,10 @@ worm: { require: false } # warn on non-WORM and proceed. true means fail closed
 Any field can also be set by a variable named after its path, such as `GITDR_WORM_REQUIRE=true`.
 gitdr stops on a key it does not know and on a value it cannot read, and says where it is.
 
+Repositories are copied through `TMPDIR`. With `backup: { maxRepoSize: 20GiB }` one that outgrows
+the disk fails by itself, by name, and the others are still copied. Leave room for twice that, for
+each of the `backup.concurrency` repositories (4) copied at once.
+
 ## 6. Secrets (env only, never in the YAML)
 
 ```sh

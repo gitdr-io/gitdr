@@ -547,6 +547,25 @@ RELEASE.2026-09-22T19-25-18Z.*
   MiB on two threads. The settings change how much memory git uses, not the objects, refs or
   deltas it fetches and bundles. gitdr has no setting for them, and as `GIT_CONFIG_*` pairs they
   outrank any git configuration file. *Added in v0.1.21.*
+- Bounded size. `backup.maxRepoSize` (`GITDR_BACKUP_MAXREPOSIZE`), a size in KiB, MiB, GiB or TiB
+  such as `20GiB`, is the most one repository may take, its git data and its LFS objects together.
+  Left out, there is no limit. A repository over it fails by name with its size and the limit,
+  nothing is stored for it, and the others go on. It is a limit on copying, so a repository whose
+  refs have not moved since its last good copy is skipped as before, whatever its size (§11).
+  - A size the source reports, as GitHub does, fails a repository before its clone and never passes
+    one. It is the source's own count, and can be more than a clone takes.
+  - The kernel holds git to the limit (`RLIMIT_FSIZE`), so the pack of a clone stops there, and then
+    everything the clone left is measured. To start git with that limit on it, gitdr starts itself
+    under the name `gitdr-file-limit`, and that process becomes git.
+  - The sizes in the LFS pointers are added to it before any object is fetched, a missing object's
+    too (§3). An object can be larger than its pointer says, so what arrives is counted as well,
+    once a second, and over the limit the fetch is stopped.
+  - The LFS archive and the bundle made from the clone may not take more than the limit together.
+
+  So a repository never holds more than twice the limit on the scratch disk, `TMPDIR`: the clone,
+  and what is made from it. An LFS fetch can pass the limit by what arrives in a second, and
+  encryption adds a fortieth of a percent. Up to `backup.concurrency` repositories are there at
+  once. *Added 2026-12-22.*
 - No telemetry.
 
 ## 7. Restore

@@ -44,18 +44,18 @@ var maxMissingLFS = 100_000
 // No source holds half of that, so a repository past it has a pointer somebody made up.
 const maxLFSBytes = 1 << 59
 
-// countable refuses pointers that add up to more than git-lfs can count, by the one that claims the
-// most.
-func countable(needed []gitexec.LFSObject) error {
+// claimedBytes is what the pointers add up to, and an error when that is more than git-lfs can
+// count, by the one that claims the most.
+func claimedBytes(needed []gitexec.LFSObject) (int64, error) {
 	var total int64
 	for _, o := range needed {
 		if o.Size > maxLFSBytes-total {
 			most := slices.MaxFunc(needed, func(a, b gitexec.LFSObject) int { return cmp.Compare(a.Size, b.Size) })
-			return fmt.Errorf("the repository's LFS pointers claim more bytes than git-lfs can count: the one to %s claims %d", most.OID, most.Size)
+			return 0, fmt.Errorf("the repository's LFS pointers claim more bytes than git-lfs can count: the one to %s claims %d", most.OID, most.Size)
 		}
 		total += o.Size
 	}
-	return nil
+	return total, nil
 }
 
 // notFetched is the objects of needed that are not in the LFS store at objects, sorted by id.
@@ -108,7 +108,7 @@ func (r *backupRun) askFor(ctx context.Context, cloneURL string, missing []Missi
 	for i, o := range missing {
 		objs[i] = gitexec.LFSObject{OID: o.OID, Size: o.Size}
 	}
-	err = r.git.LFSAsk(ctx, cloneURL, objs, gitexec.Options{AuthHeader: auth})
+	err = r.git.LFSAsk(ctx, cloneURL, objs, gitexec.Options{AuthHeader: auth, MaxLFSBytes: int64(r.cfg.Backup.MaxRepoSize)})
 	var ended *gitexec.LFSFetchError
 	switch {
 	case err == nil:

@@ -233,6 +233,12 @@ func everyGitCommand(g *Git, dir string) []gitCommand {
 			_ = g.LFSAsk(ctx, fakeRemote, []LFSObject{{OID: strings.Repeat("ab", 32), Size: 1}}, auth)
 		}},
 		{name: "init and lfs ls-files", run: func() { _ = g.CheckLFS(ctx) }},
+		{name: "clone --mirror with a limit", network: true, run: func() {
+			_ = g.WithMaxFile(1<<20).CloneMirror(ctx, fakeRemote, filepath.Join(dir, "m.git"), auth)
+		}},
+		{name: "lfs fetch with a limit", network: true, run: func() {
+			_ = g.LFSFetchAll(ctx, dir, fakeRemote, Options{AuthHeader: fakeHeader, MaxLFSBytes: 1 << 20})
+		}},
 		{name: "rev-list and cat-file", run: func() {
 			_, _ = g.LFSNamedIn(ctx, dir, []string{strings.Repeat("ab", 20)}, []LFSObject{{OID: strings.Repeat("ab", 32), Size: 1}})
 		}},
@@ -653,7 +659,9 @@ func TestAStalledTransferIsAborted(t *testing.T) {
 
 // Every git process starts in command(), which is what makes the limits and the scoped header
 // something no command can be started without. A second exec.Command anywhere in the tree would
-// be a second way to start one, with whatever environment its author remembered.
+// be a second way to start one, with whatever environment its author remembered. So would a process
+// that turns itself into another program. There is one, which becomes the git command() built, in the
+// environment command() gave it (becomeLimited).
 //
 // Tests are left out, and so is code built only under the scale tag, the scale harness's tools,
 // which never reach the binary: cgroupwatch starts the engine itself inside a container.
@@ -692,8 +700,10 @@ func TestGitIsStartedInOnePlace(t *testing.T) {
 			return err
 		}
 		for i, line := range strings.Split(string(b), "\n") {
-			if code, _, _ := strings.Cut(line, "//"); strings.Contains(code, "exec.Command") {
-				sites = append(sites, fmt.Sprintf("%s:%d", rel, i+1))
+			for _, start := range []string{"exec.Command", "syscall.Exec", "ForkExec", "StartProcess"} {
+				if code, _, _ := strings.Cut(line, "//"); strings.Contains(code, start) {
+					sites = append(sites, fmt.Sprintf("%s:%d %s", rel, i+1, start))
+				}
 			}
 		}
 		return nil
@@ -701,8 +711,11 @@ func TestGitIsStartedInOnePlace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sites) != 1 || !strings.HasPrefix(sites[0], filepath.Join("internal", "gitexec", "gitexec.go")+":") {
-		t.Errorf("git must be started in exactly one place, gitexec's command(); found %d:\n  %s",
+	in := func(site, file, start string) bool {
+		return strings.HasPrefix(site, filepath.Join("internal", "gitexec", file)+":") && strings.HasSuffix(site, " "+start)
+	}
+	if len(sites) != 2 || !in(sites[0], "gitexec.go", "exec.Command") || !in(sites[1], "limit.go", "syscall.Exec") {
+		t.Errorf("git must be started in exactly one place, gitexec's command(), and become one in becomeLimited; found %d:\n  %s",
 			len(sites), strings.Join(sites, "\n  "))
 	}
 }

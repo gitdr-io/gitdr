@@ -30,15 +30,17 @@ func dumpableFlag(t *testing.T) uintptr {
 	return flag
 }
 
-// The two programs this test binary becomes when TestTheKernelClosesTheStartupWindow copies it:
-// the engine, which starts as gitdr does, init included, and exits; and a reader, which starts
-// the engine and reads its environment for as long as it runs.
+// The programs this test binary becomes when a test copies it: the engine, which starts as gitdr
+// does, init included, and exits; a reader, which starts the engine and reads its environment for as
+// long as it runs; and an engine that clones with a limit on the size of a repository.
 func TestMain(m *testing.M) {
 	switch filepath.Base(os.Args[0]) {
 	case "gitdr":
 		os.Exit(0)
 	case "reader":
 		os.Exit(readWhileItStarts(os.Args[1]))
+	case "limiter":
+		os.Exit(cloneWithALimit())
 	}
 	os.Exit(m.Run())
 }
@@ -48,6 +50,20 @@ const startupCanary = "canary-startup-signing-key"
 
 // engineUser is the uid and gid the image runs gitdr as.
 const engineUser = 65532
+
+// becomeEngineUser makes this process the user the image runs gitdr as.
+func becomeEngineUser() error {
+	for _, step := range []func() error{
+		func() error { return syscall.Setgroups(nil) },
+		func() error { return syscall.Setgid(engineUser) },
+		func() error { return syscall.Setuid(engineUser) },
+	} {
+		if err := step(); err != nil {
+			return fmt.Errorf("take the engine's user: %w", err)
+		}
+	}
+	return nil
+}
 
 // readWhileItStarts takes the engine's user, starts the engine at path with a secret in its
 // environment, reads /proc/<pid>/environ until the engine exits, and prints whether any read held
@@ -59,15 +75,9 @@ const engineUser = 65532
 // SysProcAttr.Credential, the reader would change the test binary's own flag, which on a host with
 // fs.suid_dumpable=2 is what TestGitCannotReadTheEngine then found.
 func readWhileItStarts(path string) int {
-	for _, step := range []func() error{
-		func() error { return syscall.Setgroups(nil) },
-		func() error { return syscall.Setgid(engineUser) },
-		func() error { return syscall.Setuid(engineUser) },
-	} {
-		if err := step(); err != nil {
-			fmt.Fprintln(os.Stderr, "take the engine's user:", err)
-			return 2
-		}
+	if err := becomeEngineUser(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
 	}
 	cmd := exec.Command(path)
 	cmd.Env = []string{"GITDR_MANIFEST_SIGNING_KEY=" + startupCanary}
@@ -93,6 +103,20 @@ func readWhileItStarts(path string) int {
 	}
 }
 
+// needsRoot skips a test that is not run as root. A gate that runs these as root sets
+// GITDR_TEST_NEEDS_ROOT, so losing root there fails the gate instead of skipping the proof. Anywhere
+// else it is skipped, as other tests skip what their machine cannot do.
+func needsRoot(t *testing.T, why string) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		return
+	}
+	if os.Getenv("GITDR_TEST_NEEDS_ROOT") != "" {
+		t.Fatal("not root: GITDR_TEST_NEEDS_ROOT is set, and " + why)
+	}
+	t.Skip("needs root: " + why)
+}
+
 // The kernel starts a program non-dumpable, before its first instruction, when the user running it
 // cannot read its file. init's prctl comes later: the Go runtime and every package's init run
 // first, and for those milliseconds any process with the engine's user can read the engine's
@@ -104,15 +128,7 @@ func readWhileItStarts(path string) int {
 // links package main and so starts as gitdr does. Readable, the window is there to be read, which
 // is the control; owned by root with mode 0711, no start may leak.
 func TestTheKernelClosesTheStartupWindow(t *testing.T) {
-	if os.Geteuid() != 0 {
-		// A gate that runs this as root sets GITDR_TEST_NEEDS_ROOT, so losing root there fails
-		// the gate instead of skipping the proof. Anywhere else it is skipped, as other tests skip
-		// what their machine cannot do.
-		if os.Getenv("GITDR_TEST_NEEDS_ROOT") != "" {
-			t.Fatal("not root: GITDR_TEST_NEEDS_ROOT is set, and this test gives the engine to root and runs it as another user")
-		}
-		t.Skip("needs root, to give the engine to root and run it as another user")
-	}
+	needsRoot(t, "this test gives the engine to root and runs it as another user")
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

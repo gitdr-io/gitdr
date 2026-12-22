@@ -26,6 +26,7 @@ func TestAVariableThatCannotBeReadIsAnError(t *testing.T) {
 		yesOrNo  = "true or false"
 		number   = "a whole number"
 		duration = "a duration such as 90m"
+		size     = "a size such as 20GiB"
 	)
 	for _, tc := range []struct{ name, value, takes string }{
 		{"GITDR_WORM_REQUIRE", "yes", yesOrNo},
@@ -40,6 +41,7 @@ func TestAVariableThatCannotBeReadIsAnError(t *testing.T) {
 		{"GITDR_DESTINATION_S3_MULTIPARTTHRESHOLD", "8MiB", number},
 		{"GITDR_DESTINATION_S3_PARTSIZE", "9999999999999999999", number},
 		{"GITDR_SOURCE_GITHUB_MAXRATELIMITWAIT", "90", duration},
+		{"GITDR_BACKUP_MAXREPOSIZE", "20GB", size},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(tc.name, tc.value)

@@ -122,6 +122,9 @@ type BackupConfig struct {
 	Concurrency int  `yaml:"concurrency"` // parallel repos, and artifacts verify reads at once; default 4
 	Resume      bool `yaml:"resume"`      // skip repos a manifest records as copied on the run date
 	LFS         bool `yaml:"lfs"`         // fetch Git LFS objects; default true
+	// MaxRepoSize is the most one repository may take, its git data and its LFS objects together.
+	// One over it fails and the others go on. Zero, the default, is no limit. SPEC §6.
+	MaxRepoSize Size `yaml:"maxRepoSize"`
 	// Recopy names repositories the run copies even when their refs have not moved, each exactly
 	// as the manifest names it: owner/name, or group/subgroup/name on GitLab. --recopy and
 	// GITDR_BACKUP_RECOPY take a comma-separated list. A copy made earlier the same UTC date is not
@@ -237,6 +240,7 @@ func (r *envReader) readInto(c *Config) {
 	envValue(r, &c.Backup.Concurrency, "BACKUP_CONCURRENCY", strconv.Atoi)
 	envValue(r, &c.Backup.Resume, "BACKUP_RESUME", strconv.ParseBool)
 	envValue(r, &c.Backup.LFS, "BACKUP_LFS", strconv.ParseBool)
+	envValue(r, &c.Backup.MaxRepoSize, "BACKUP_MAXREPOSIZE", parseSize)
 	r.list(&c.Backup.Recopy, "BACKUP_RECOPY")
 
 	r.text(&c.Manifest.SigningKeyPath, "MANIFEST_SIGNINGKEYPATH")

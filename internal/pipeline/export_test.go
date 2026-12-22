@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"os"
 	"sync"
 	"time"
 )
@@ -24,6 +25,18 @@ func HoldLFSArchiveForTest(started chan<- struct{}, release <-chan struct{}) (re
 		once.Do(func() { close(started) })
 		<-release
 		return moveIntoTar(ctx, src, dst)
+	}
+	return func() { archiveLFS = moveIntoTar }
+}
+
+// GrowLFSArchiveForTest makes every LFS archive size bytes long, until the returned function puts the
+// real archiver back. A test that uses it must not run in parallel with another backup.
+func GrowLFSArchiveForTest(size int64) (restore func()) {
+	archiveLFS = func(ctx context.Context, src, dst string) error {
+		if err := moveIntoTar(ctx, src, dst); err != nil {
+			return err
+		}
+		return os.Truncate(dst, size)
 	}
 	return func() { archiveLFS = moveIntoTar }
 }

@@ -125,10 +125,10 @@ func misreadValue(n *yaml.Node, t reflect.Type, path string) []error {
 		return nil
 	}
 	var number float64
-	switch n.ShortTag() {
-	case "!!null":
+	switch tag := n.ShortTag(); {
+	case tag == "!!null":
 		return []error{fmt.Errorf("line %d: %s takes %s, and it is empty", n.Line, path, want)}
-	case "!!float":
+	case tag == "!!float" && t != reflect.TypeFor[Size](): // which reads its own value
 		if err := n.Decode(&number); err == nil && number != math.Trunc(number) {
 			return []error{fmt.Errorf("line %d: %s takes %s, not %s", n.Line, path, want, shown(n.Value))}
 		}
@@ -171,6 +171,8 @@ func takes(t reflect.Type) string {
 	switch {
 	case t == reflect.TypeFor[time.Duration]():
 		return "a duration such as 90m"
+	case t == reflect.TypeFor[Size]():
+		return "a size such as 20GiB"
 	case t.Kind() == reflect.Bool:
 		return "true or false"
 	case t.Kind() == reflect.Int || t.Kind() == reflect.Int64:

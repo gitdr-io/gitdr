@@ -21,8 +21,9 @@ import (
 
 // Git runs git subcommands.
 type Git struct {
-	bin    string
-	logger *slog.Logger
+	bin     string
+	logger  *slog.Logger
+	maxFile int64 // WithMaxFile
 }
 
 // New returns a Git runner. A nil logger falls back to slog.Default().
@@ -38,6 +39,9 @@ type Options struct {
 	// AuthHeader, if set, is sent as an HTTP Authorization header (e.g.
 	// "Authorization: Basic ...") scoped to the clone host, via env not argv.
 	AuthHeader string
+	// MaxLFSBytes is the most the LFS objects a fetch leaves in the repository may take together,
+	// the ones that were there before it included. Zero is no limit.
+	MaxLFSBytes int64
 }
 
 type gitConfig struct{ key, value string }
@@ -455,6 +459,9 @@ func (g *Git) run(ctx context.Context, workdir string, cfg []gitConfig, args ...
 	cmd.Stderr = stderr
 	g.logger.Debug("git", "args", args, "dir", workdir) // args carry no secrets by construction
 	if err := cmd.Run(); err != nil {
+		if g.maxFile > 0 && hitMaxFile(stderr.String()) {
+			err = &TooLargeError{Wrote: g.maxFile, Most: g.maxFile}
+		}
 		return fmt.Errorf("git %s: %w: %s", args[0], err, stderr)
 	}
 	return nil
@@ -516,6 +523,9 @@ func (g *Git) command(ctx context.Context, workdir string, cfg []gitConfig, extr
 	// for that child however long it ran. A stopped run then never got as far as its manifest.
 	// Wait now gives such a child waitDelay to let go, and then closes the pipes itself.
 	cmd.WaitDelay = waitDelay
+	if g.maxFile > 0 {
+		limitFile(cmd, g.maxFile)
+	}
 	return cmd
 }
 

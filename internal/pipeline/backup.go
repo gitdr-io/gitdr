@@ -852,6 +852,10 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 		entry.LFSMissing = nil
 		return entry, nil
 	}
+	limit := r.cfg.Backup.MaxRepoSize
+	if err := saidTooLarge(repo, limit); err != nil {
+		return fail(err)
+	}
 
 	tmp, err := os.MkdirTemp("", "gitdr-backup-")
 	if err != nil {
@@ -880,6 +884,7 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 		return fail(fmt.Errorf("metadata: %w", metaErr))
 	}
 
+	var stopped *gitexec.TooLargeError
 	if err := retry(ctx, 3, time.Second, func() error {
 		_ = os.RemoveAll(mirror) // clear any partial clone before retrying
 		// Inside the retry, so an attempt made after the token was replaced uses the
@@ -888,8 +893,19 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 		if err != nil {
 			return fmt.Errorf("source auth: %w", err)
 		}
-		return r.git.CloneMirror(ctx, cloneURL, mirror, gitexec.Options{AuthHeader: auth})
+		err = r.git.WithMaxFile(int64(limit)).CloneMirror(ctx, cloneURL, mirror, gitexec.Options{AuthHeader: auth})
+		if errors.As(err, &stopped) {
+			return nil // another attempt would be stopped at the same place
+		}
+		return err
 	}); err != nil {
+		return fail(err)
+	}
+	if stopped != nil {
+		return fail(overLimit(limit, "its clone was stopped at %s", limit.Amount(stopped.Wrote)))
+	}
+	cloned, err := cloneTakes(mirror, limit)
+	if err != nil {
 		return fail(err)
 	}
 	// The refs the copy is made from, read back from the mirror: nothing changes them before the
@@ -920,10 +936,11 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 	}
 
 	var files []*stagedArtifact
+	var archived int64 // what the LFS archive takes
 	// LFS objects, fetched while the source is being read and archived before anything is
 	// written. Nothing to fetch without refs: LFS objects are pointed at by commits.
 	if hasRefs && r.cfg.Backup.LFS && gitexec.LFSAvailable() {
-		missing, err := r.fetchLFS(ctx, repo, mirror, cloneURL)
+		missing, err := r.fetchLFS(ctx, repo, mirror, cloneURL, cloned)
 		if err != nil {
 			return fail(err)
 		}
@@ -939,11 +956,26 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 			if err := archiveLFS(ctx, lfsDir, lfsTar); err != nil {
 				return fail(err)
 			}
+			info, err := os.Stat(lfsTar)
+			if err != nil {
+				return fail(fmt.Errorf("lfs: %w", err))
+			}
+			if archived = info.Size(); limit > 0 && archived >= int64(limit) {
+				return fail(overLimit(limit, "its LFS archive takes %s", limit.Amount(archived)))
+			}
 			files = append(files, &stagedArtifact{kind: "lfs", key: key(".lfs.tar"), path: lfsTar})
 		}
 	}
 	if hasRefs {
-		if err := r.git.BundleAll(ctx, mirror, bundlePath); err != nil {
+		var left int64 // what the archive leaves for the bundle, 0 when there is no limit
+		if limit > 0 {
+			left = int64(limit) - archived
+		}
+		err := r.git.WithMaxFile(left).BundleAll(ctx, mirror, bundlePath)
+		if errors.As(err, &stopped) {
+			return fail(overLimit(limit, "its LFS archive takes %s and its bundle was stopped at %s", limit.Amount(archived), limit.Amount(stopped.Wrote)))
+		}
+		if err != nil {
 			return fail(err)
 		}
 		// The bundle declares the refs the copy records, or it is not the copy they describe.
@@ -1031,7 +1063,10 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 //
 // An attempt that failed can leave git-lfs's log of it in lfs/, with the header in it, so only
 // lfs/objects is archived (keepOnlyObjects).
-func (r *backupRun) fetchLFS(ctx context.Context, repo source.Repo, mirror, cloneURL string) ([]MissingLFS, error) {
+//
+// cloned is how much of backup.maxRepoSize the clone takes. What the pointers claim is held to the
+// rest before anything is fetched, and what arrives is held to it as it does (gitexec's runWithin).
+func (r *backupRun) fetchLFS(ctx context.Context, repo source.Repo, mirror, cloneURL string, cloned int64) ([]MissingLFS, error) {
 	objects := filepath.Join(mirror, "lfs", "objects")
 	needed, err := r.git.LFSObjects(ctx, mirror)
 	if err != nil {
@@ -1040,8 +1075,17 @@ func (r *backupRun) fetchLFS(ctx context.Context, repo source.Repo, mirror, clon
 	if len(needed) == 0 {
 		return nil, nil
 	}
-	if err := countable(needed); err != nil {
+	claimed, err := claimedBytes(needed)
+	if err != nil {
 		return nil, fmt.Errorf("lfs: %w", err)
+	}
+	var left int64 // what the clone leaves for them, 0 when there is no limit
+	limit := r.cfg.Backup.MaxRepoSize
+	if limit > 0 {
+		if left = int64(limit) - cloned; claimed > left {
+			return nil, overLimit(limit, "its clone takes %s and its LFS objects %s more, so none of them was fetched",
+				limit.Amount(cloned), limit.Amount(claimed))
+		}
 	}
 	had := countFiles(objects)
 	for attempt := 1; ; attempt++ {
@@ -1049,7 +1093,12 @@ func (r *backupRun) fetchLFS(ctx context.Context, repo source.Repo, mirror, clon
 		if err != nil {
 			return nil, fmt.Errorf("lfs fetch: source auth: %w", err)
 		}
-		err = r.git.LFSFetchAll(ctx, mirror, cloneURL, gitexec.Options{AuthHeader: auth})
+		err = r.git.LFSFetchAll(ctx, mirror, cloneURL, gitexec.Options{AuthHeader: auth, MaxLFSBytes: left})
+		var stopped *gitexec.TooLargeError
+		if errors.As(err, &stopped) {
+			return nil, overLimit(limit, "its clone takes %s and its LFS objects took %s more before the fetch was stopped, where their pointers add up to %s",
+				limit.Amount(cloned), limit.Amount(stopped.Wrote), limit.Amount(claimed))
+		}
 		absent := notFetched(objects, needed)
 		if err == nil {
 			if len(absent) > 0 {
