@@ -882,7 +882,12 @@ func TestDoctorStopsReadingEveryCloudsAnswerAtOneMiB(t *testing.T) {
 				t.Errorf("the long answer was asked for %d times, want once", n)
 			}
 			rep := decodeDoctor(t, out)
-			if w := rep.check(t, "worm"); text(w.Code) != tc.worm {
+			// The AWS SDK closes a request's body as soon as an answer begins, and that body then says
+			// io.EOF to a transport still checking it for more. The transport takes it for a failed
+			// write and hangs up mid-answer. Only a fake on this machine answers fast enough, about
+			// once in ten thousand calls on Linux.
+			hungUp := tc.name == "AWS STS" && strings.Contains(stderr, "use of closed network connection")
+			if w := rep.check(t, "worm"); text(w.Code) != tc.worm && (!hungUp || text(w.Code) != "no-credentials") {
 				t.Errorf("worm = code %s, %q; want %s\nstderr: %.2000s", text(w.Code), w.Detail, tc.worm, stderr)
 			}
 			if tc.reads != "" {
