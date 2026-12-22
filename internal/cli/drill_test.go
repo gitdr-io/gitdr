@@ -231,6 +231,90 @@ func TestDrillJSONSaysWhereTheReportIs(t *testing.T) {
 	}
 }
 
+// Pins the two fields that say what a drill covered: how a sample was picked, and which earlier
+// run's manifest holds a copy the drilled one does not. Each is absent when it has nothing to say.
+func TestDrillJSONSaysWhatWasTried(t *testing.T) {
+	const earlier = "gitlab.com/acme/manifests/20260920T110000Z.manifest.json"
+	read := func(res *pipeline.DrillResult) (top, repo map[string]any) {
+		out := captureStdout(t, func() { emitDrill("json", drillOutputFor(res, false)) })
+		if err := json.Unmarshal([]byte(out), &top); err != nil {
+			t.Fatalf("output is not valid JSON: %v\n%s", err, out)
+		}
+		return top, top["repos"].([]any)[0].(map[string]any)
+	}
+
+	res := sampleDrill("k")
+	top, repo := read(res)
+	if v, ok := top["sampledBy"]; ok {
+		t.Errorf("sampledBy = %v on a drill of everything, want it absent", v)
+	}
+	if v, ok := repo["copyManifestKey"]; ok {
+		t.Errorf("copyManifestKey = %v for a copy the drilled manifest holds, want it absent", v)
+	}
+
+	res.Report.Eligible, res.Report.SampledBy = 1000, pipeline.SampleSlugOrder
+	res.Report.Repos[0].CopyManifestKey = earlier
+	top, repo = read(res)
+	if top["sampledBy"] != "slug-order" {
+		t.Errorf("sampledBy = %v, want slug-order", top["sampledBy"])
+	}
+	if repo["copyManifestKey"] != earlier {
+		t.Errorf("copyManifestKey = %v, want %s", repo["copyManifestKey"], earlier)
+	}
+}
+
+// The human summary says the same two things, and neither when there is nothing to say.
+func TestTheDrillSummarySaysWhatWasTried(t *testing.T) {
+	ok := func(slug, from string) pipeline.DrillRepo {
+		return pipeline.DrillRepo{Slug: slug, Status: pipeline.StatusSuccess, CopyManifestKey: from}
+	}
+	for _, tc := range []struct {
+		name          string
+		eligible      int
+		repos         []pipeline.DrillRepo
+		want, mustNot []string
+	}{
+		{
+			name: "everything, copied that night", eligible: 2,
+			repos:   []pipeline.DrillRepo{ok("a/1", ""), ok("a/2", "")},
+			want:    []string{"all 2 repositories restored"},
+			mustNot: []string{"earlier run", "sample"},
+		},
+		{
+			name: "some of it copied by earlier runs", eligible: 3,
+			repos:   []pipeline.DrillRepo{ok("a/1", "m1"), ok("a/2", ""), ok("a/3", "m2")},
+			want:    []string{"all 3 repositories restored", "for 2 of them the copy is one an earlier run made"},
+			mustNot: []string{"sample"},
+		},
+		{
+			name: "a sample", eligible: 1000,
+			repos:   []pipeline.DrillRepo{ok("a/1", ""), ok("a/2", "")},
+			want:    []string{"2 of 1000 repositories restored", "the first 2 in slug order", "998 not tried"},
+			mustNot: []string{"earlier run"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := "gitlab.com/acme/drills/d.drill.json"
+			out := captureStdout(t, func() {
+				printDrill(drillOutput{ReportKey: &key, DrillReport: &pipeline.DrillReport{
+					Status: "success", ManifestKey: "gitlab.com/acme/manifests/m.json", ManifestSigned: true,
+					Eligible: tc.eligible, Drilled: len(tc.repos), Repos: tc.repos,
+				}})
+			})
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("the summary does not say %q:\n%s", w, out)
+				}
+			}
+			for _, m := range tc.mustNot {
+				if strings.Contains(out, m) {
+					t.Errorf("the summary says %q:\n%s", m, out)
+				}
+			}
+		})
+	}
+}
+
 // The report is signed over its own JSON. If the key ever lands in those bytes, the signature
 // covers a location instead of a document, and `verify -drill` fails on every copy of it.
 func TestReportKeyStaysOutOfTheSignedReport(t *testing.T) {

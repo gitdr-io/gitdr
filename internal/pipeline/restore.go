@@ -476,7 +476,7 @@ func findRestoreChecks(ctx context.Context, d dest.Destination, pub ed25519.Publ
 	dirs := manifestSearchDirs(req.Host, req.Owner)
 	slug := req.Owner + "/" + req.Name
 
-	search := newCopySearch(d, pub, log, func(s string) bool { return s == slug })
+	search := newCopySearch(d, pub, log, func(e RepoEntry) (RepoEntry, bool) { return e, e.Slug == slug })
 	found, rep, err := search.find(ctx, dirs, day, slug, []string{bundleKey}, time.Time{})
 	if err != nil {
 		return nil, err

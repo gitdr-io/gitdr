@@ -95,9 +95,15 @@ type backupRun struct {
 	// when there was no previous run or its manifest could not be read, in which case every
 	// repository is copied in full. See previous.go.
 	previous map[string]previousCopy
-	// copies finds the manifest that records a copy under this run's date, for a repository a
-	// same-day rerun finds objects for. See recorded.go.
+	// manifestDir is where this run files its manifest, and found the previous ones.
+	manifestDir string
+	// copies finds the manifest that records a copy: the one under this run's date, for a repository
+	// a same-day rerun finds objects for, and the one an unchanged repository relies on. See
+	// recorded.go.
 	copies *copySearch
+	// unchecked is the unchanged repositories whose copy the store would not show. See
+	// storedcopy.go.
+	unchecked uncheckedCopies
 	// recopy is the repositories, by slug, that this run copies even when their refs have not
 	// moved: the ones backup.recopy names that the source listed. See namedForRecopy.
 	recopy map[string]bool
@@ -157,8 +163,9 @@ func (r *backupRun) run(ctx context.Context) (*BackupResult, error) {
 		selected[repo.Slug()] = true
 	}
 	r.recopy = r.namedForRecopy(selected)
-	r.previous = r.loadPrevious(work, manifestDir(repos), selected)
-	r.copies = newCopySearch(r.dst, r.pub, r.log, func(slug string) bool { return selected[slug] })
+	r.manifestDir = manifestDir(repos)
+	r.previous = r.loadPrevious(work, r.manifestDir, selected)
+	r.copies = newCopySearch(r.dst, r.pub, r.log, r.entriesToKeep(selected))
 
 	// The first of the run's events (SPEC §11): how many repositories it will report on. From
 	// here every one of them gets its repo finished, however the run ends.
@@ -173,6 +180,7 @@ func (r *backupRun) run(ctx context.Context) (*BackupResult, error) {
 	if work.Err() != nil {
 		r.log.Warn("the run was stopped before it finished; filing what it did", "cause", context.Cause(work))
 	}
+	r.warnUnchecked()
 
 	// What actually landed on one object, before the manifest is composed and signed.
 	observed, verdict := r.observeRetention(final, entries)
@@ -200,7 +208,7 @@ func (r *backupRun) run(ctx context.Context) (*BackupResult, error) {
 		Repos:      entries,
 	}
 
-	key, err := r.uploadManifest(final, m, manifestDir(repos), ret)
+	key, err := r.uploadManifest(final, m, r.manifestDir, ret)
 	res := &BackupResult{Manifest: m, ManifestKey: key}
 	if err != nil {
 		return res, fmt.Errorf("manifest: %w", err)
@@ -570,6 +578,22 @@ func (r *backupRun) backupOne(ctx context.Context, repo source.Repo, ret dest.Re
 		if d.skip && r.recopy[repo.Slug()] {
 			r.log.Info("repo unchanged, but named for a recopy; copying again", "repo", repo.Slug())
 			d = unchangedDecision{}
+		}
+		// The copy has to be there. One that is not is made again, as if the refs had moved.
+		if d.skip {
+			switch missing, err := r.missingFromCopy(ctx, repo, prev); {
+			case err != nil && ctx.Err() != nil:
+				// Stopped before the store answered, which is not a store that would not.
+				entry := failedEntry(repo.Slug(), fmt.Errorf("look for its copy: %w", err))
+				r.log.Error("repo backup failed", "repo", repo.Slug(), "err", entry.Error)
+				return entry
+			case err != nil:
+				r.unchecked.add(err)
+			case missing != "":
+				r.log.Warn("an unchanged repository's copy is gone from the destination or incomplete; copying the repository again",
+					"repo", repo.Slug(), "missing", missing, "copiedAt", prev.copiedAt.UTC().Format(time.RFC3339))
+				d = unchangedDecision{}
+			}
 		}
 		if d.skip {
 			copiedAt := prev.copiedAt

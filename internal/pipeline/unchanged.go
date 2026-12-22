@@ -23,7 +23,8 @@ import (
 // being relied on still exists. Object lock protects it until its retain-until date and not
 // one second longer, so a repository that never changes would be skipped until its last copy
 // aged out of retention and then have no copy at all — turning a saving into data loss. So a
-// copy is refreshed well before it expires, however unchanged the repository is.
+// copy is refreshed well before it expires, however unchanged the repository is. That the copy is
+// there today is not taken from its age: the store is asked, in storedcopy.go.
 
 // unchangedDecision is why a repository was or was not skipped, in a form a test can assert
 // and a log line can print.

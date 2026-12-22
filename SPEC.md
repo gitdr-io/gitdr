@@ -590,8 +590,12 @@ that wrote it.
 then picks the repository in it, and the host and date come from the manifest, so `-host` and
 `-date` are refused. `-manifest` needs the public key. The manifest has to verify, carry a
 `gitdr.manifest/` schema and be named for its own `finishedAt`. This is the form for anything a
-drill passed, since `gitdr restore -manifest <drilled key> -repo <slug> -out <dir>` restores
-exactly what the drill restored.
+drill passed: `gitdr restore -manifest <key> -repo <slug> -out <dir>` restores exactly what the
+drill restored, where `<key>` is the repository's `copyManifestKey` in the drill report (§11), or
+the drilled manifest when it has none. Restore refuses the drilled key for a repository that run
+skipped as unchanged, because that manifest does not hold the copy. *Changed 2026-12-22. Up to
+v0.1.27 a drill never restored such a repository, so the drilled key was right for everything it
+passed.*
 
 Without `-manifest`, restore looks in the repository's own namespace, then each namespace above
 it, then `{host}/manifests/`, for a manifest that finished on the backup's date or the day
@@ -651,6 +655,12 @@ A field printed to stdout beside a signed document changes no document, so it ta
 dated note here. Examples are `backup`'s `manifestKey` and `drill`'s `reportKey`. The same
 goes for a new command, flag or output shape. Removing or repurposing anything a consumer
 already reads is a break under either rule, and is not done.
+
+One kind of field joins a versioned document without a new version: an optional one that a reader
+can ignore and still read every other field as before, and whose absence states one fact, given in
+its dated note and true of every document of that version, never that the engine was too old to
+say. A change to an existing field is not covered. `unavailable` in `gitdr.meta/v1` joined this
+way, and so do `copyManifestKey` and `sampledBy` in `gitdr.drill/v1`. *Written down 2026-12-22.*
 
 v2 records the immutability observed at write time, since gitdr now writes to non-WORM
 destinations too (§4). `destination.wormImmutable` and `wormDetails` capture it. The
@@ -773,6 +783,39 @@ repository uncopied, every run green, until the refresh. A signing key rotated s
 was written fails the check as a forgery does: the next run copies what that manifest recorded,
 once, and a same-day rerun fails by name the repositories copied under the old key that day.
 
+**A skip asks the store for the copy it relies on.** The refs say nothing changed and `copiedAt`
+says the copy is young enough. Neither says it is still there. So before a run skips a repository
+as unchanged it lists the folder of that copy, once, and reads nothing in it. The folder has to
+hold every artifact the signed manifest of the run that made the copy records for it. A restore
+needs the bundle, its checksum and the LFS archive, nobody can ask the forge for that night's
+metadata again, and `verify` and a drill hold the copy to the same list. There are three answers:
+
+- **It is there.** The repository is skipped.
+- **It is not**, because an artifact is missing or no manifest that verifies records the copy. The
+  repository is copied again under the run's date, and a warning names it and what is missing.
+- **The store would not say.** The skip stands, and the run warns once: how many copies it could not
+  check, the store's error, and the permission that lets it look. That is `s3:ListBucket`
+  (`listFiles` on a Backblaze B2 key), `storage.objects.list`, or the role Storage Blob Data Reader.
+  The other choice would be to copy everything again every night. The manifest does not record that
+  a skip went unchecked.
+
+What the objects hold is not looked at, which is the work of `verify` and `drill`. A same-day
+rerun's skip has listed its folder since v0.1.21. *Changed 2026-12-22. Up to v0.1.27 a run went by
+the refs and the age alone, so a repository whose copy a lifecycle rule or a person had deleted was
+reported as protected for up to thirty days with nothing stored for it. `gitdr.manifest/v5` is
+unchanged.*
+
+**Finding the run that made a copy.** A skipped entry does not name the manifest its copy is in. It
+carries `copiedAt`, and a manifest is named for the second its run finished. So the search starts at
+the first manifest named at or after `copiedAt`, and the one it wants has a `success` for the
+repository with that same `copiedAt`. That is the first one, or close behind it when other jobs
+filed theirs while the run went on. The next run and a drill look in their own manifests directory
+and then where a restore looks (§7). They list each directory once and read each manifest once,
+however many repositories rely on it. The search ends at a run that relied on the same copy, because
+that run had read the manifest being looked for, and after fifty manifests in one directory. A skip
+without a `copiedAt`, which a same-day rerun wrote up to v0.1.20, is looked up by the date of its
+run, as a restore without `-manifest` does. *Added 2026-12-22.*
+
 **Copying named repositories again, from v0.1.23.** `gitdr backup --recopy <list>`, or
 `backup.recopy` (`GITDR_BACKUP_RECOPY`) when the flag is not given, names repositories the run
 copies even when their refs have not moved. On the command line and in the environment the list is
@@ -837,6 +880,22 @@ restore*, which is A1.3**, and this product does not blur the two.
 directory, compares what came back, throws it away, and stores a signed report beside the
 manifest it drilled — through the same create-only path as everything else, so the evidence is
 as immutable as the thing it proves.
+
+**What a drill covers.** Every copy the manifest relies on. `eligible` counts the repositories the
+run copied and the ones it skipped because an earlier run had copied them. For a skipped one the
+drill finds the manifest of the run that made the copy, as described above, checks its signature,
+and restores the copy by the checksums and the refs that manifest records. The refs the skipped
+entry carries have to be those refs. The repository's entry in the report then has
+`copyManifestKey`, the key of that manifest and the one `restore -manifest` takes for the
+repository. It is absent when the drilled manifest holds the copy itself. A copy that cannot be
+found, or whose manifest does not verify, is a failed repository with the reason in its `error` and
+no `copyManifestKey`. A repository the run failed, and one with no commits, has no copy to restore
+and is not counted.
+
+*Changed 2026-12-22. Up to v0.1.27 a drill left out what the run had skipped, `eligible` with it,
+and nothing in the report said so. After a night with 37 changes in 214 repositories it restored 37
+and reported all of them, and after a night with none it restored nothing and exited 0.
+`gitdr.drill/v1` is unchanged but for the two optional fields below.*
 
 The report and its signature are written under the run's configured retention, as `backup`
 writes every artifact: `destination.retention`'s mode, until its `days` after the report is
@@ -903,7 +962,8 @@ What it does not prove, stated because the report is read by people who will act
   into the matched total.
 - **Not the whole estate, unless it says so.** `-sample` caps how many are restored, and the
   report records `eligible` and `drilled` separately so a ten-repository sample cannot be read
-  as a thousand-repository guarantee.
+  as a thousand-repository guarantee. A sample is the first ones in slug order, the same ones every
+  time, and the report says so: `sampledBy` is `slug-order`. *`sampledBy` added 2026-12-22.*
 - **`sourceMatch` is null, not false, for a pre-v3 copy.** "Not recorded" and "did not match"
   are different answers.
 - **Not LFS content off the checked-out tree.** The pointer check reads the working tree at
@@ -962,6 +1022,15 @@ exactly `gitdr.drill/v1`, so every report written after a bump would fail `verif
 every engine pinned before it.
 
 *Added in v0.1.19. `gitdr.drill/v1` and `gitdr.manifest/v5` are unchanged.*
+
+`copyManifestKey` and `sampledBy` are in the signed report, and they did not move the version
+either. On a repository that passed, an absent `copyManifestKey` says that the drilled manifest
+holds its copy. An absent `sampledBy` says that every eligible repository was drilled, or the first
+ones in slug order, the only order any release has used. A reader that ignores both still reads
+every verdict right, and the reports verify on every engine pinned before them. `eligible` means
+what it always has, every repository the backup holds a copy of. Up to v0.1.27 its value wrongly
+left out the ones the run had skipped as unchanged, and `tool.version` says which a report holds.
+*Added 2026-12-22.*
 
 ### Object layout (per run)
 

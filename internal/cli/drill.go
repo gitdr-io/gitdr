@@ -21,7 +21,8 @@ import (
 // That answers "is the copy intact", which is SOC 2 A1.2. It does not answer "does it restore",
 // which is A1.3, and blurring the two is the thing this product refuses to do. A drill actually
 // restores, and compares the result against both the bundle's own header and the ref map the
-// source advertised when the copy was made.
+// source advertised when the copy was made. It restores every copy the manifest relies on, the
+// ones earlier runs made included, so a night on which nothing changed is drilled like any other.
 //
 // It writes a signed report beside the manifest it drilled, through the same create-only path
 // as everything else and under the same retention, so the evidence is as immutable as the thing
@@ -36,7 +37,7 @@ func runDrill(ctx context.Context, args []string) int {
 	manifest := fs.String("manifest", "", "manifest object key to drill; defaults to the most recent")
 	host := fs.String("host", "", "source host, e.g. github.com; needed when -manifest is not given")
 	owner := fs.String("owner", "", "organisation; needed when -manifest is not given")
-	sample := fs.Int("sample", 0, "restore at most this many repositories, in slug order; 0 means all")
+	sample := fs.Int("sample", 0, "restore only the first this many repositories in slug order, the same ones every time; 0 means all")
 	workdir := fs.String("workdir", "", "where to restore; defaults to the system temp directory")
 	noReport := fs.Bool("no-report", false, "write nothing to the bucket: no report is signed or stored, so only a read credential and the public key are needed")
 	if err := fs.Parse(args); err != nil {
@@ -215,6 +216,12 @@ func printDrill(out drillOutput) {
 		}
 	}
 	fmt.Printf("drill %s: %s restored from %s\n", r.Status, drillScope(cameBack(r.Repos), r.Drilled, r.Eligible), r.ManifestKey)
+	if n := earlierCopies(r.Repos); n > 0 {
+		fmt.Printf("note: for %d of them the copy is one an earlier run made, checked against that run's own manifest\n", n)
+	}
+	if r.Drilled < r.Eligible {
+		fmt.Printf("note: this was a sample, the first %d in slug order, with %d not tried. Run again, it picks the same ones\n", r.Drilled, r.Eligible-r.Drilled)
+	}
 	if !r.ManifestSigned {
 		fmt.Println("note: the manifest's signature was not checked, so this proves these artifacts restore, not that gitdr wrote them")
 	}
@@ -241,6 +248,18 @@ func cameBack(repos []pipeline.DrillRepo) int {
 	n := 0
 	for _, r := range repos {
 		if r.Status == pipeline.StatusSuccess || r.SourceMatch != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// earlierCopies is how many of the drilled repositories have their copy in an earlier run than the
+// one the drill is about.
+func earlierCopies(repos []pipeline.DrillRepo) int {
+	n := 0
+	for _, r := range repos {
+		if r.CopyManifestKey != "" {
 			n++
 		}
 	}

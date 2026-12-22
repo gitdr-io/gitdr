@@ -82,7 +82,7 @@ storage calls the engine makes (`internal/dest/s3/s3.go`) for `backup`, `verify`
 | Action | S3 call | Why |
 |---|---|---|
 | `s3:GetBucketObjectLockConfiguration` | `GetObjectLockConfiguration` | the WORM check before every backup, and `doctor`. Without it the verdict is `unknown` and backups are written without retention. A bucket that says it has no Object Lock configuration is believed once a listing of one key, under `s3:ListBucket`, shows it exists |
-| `s3:ListBucket` | `ListObjectsV2` | the previous manifest, the resume check, the manifest a drill or restore looks up, the LFS archive |
+| `s3:ListBucket` | `ListObjectsV2` | the previous manifest, the resume check, whether the copy of an unchanged repository is still there, the manifest a drill or restore looks up, the LFS archive |
 | `s3:GetObject` | `GetObject`, `HeadObject` | reading manifests, signatures and artifacts back. `HeadObject` is the create-only check before each write when `endpoint` is set, and how a write whose answer was lost is settled |
 | `s3:GetObjectRetention` | `GetObjectRetention` | confirming that a run's objects hold their lock, on the smallest it wrote and the largest, so a single PUT and an upload in parts are both checked. Optional: without it the manifest says `not-checked` |
 | `s3:PutObject` | `PutObject`; `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload` | artifacts, the signed manifest, the drill report. An artifact over 4 GiB goes in parts, and AWS authorizes those three calls under `s3:PutObject` |
@@ -255,6 +255,12 @@ counted apart and named rather than folded into the total. Non-zero exit if anyt
 restore or comes back at a different commit. The signed report is stored beside the manifest,
 under the same retention as the artifacts on a locked bucket, and `reportKey` in the JSON says
 where.
+
+A run copies only the repositories that changed. The drill restores the others too, from the
+earlier run that copied them, and `copyManifestKey` in the JSON names that run's manifest. So it
+answers for every repository the run protects, and it takes the time and the download of restoring
+all of them. `--sample 10` restores only the first ten in slug order, the same ten every time, and
+the report says it was a sample.
 
 An auditor can re-run the same proof from your bucket without your signing key. Give them read
 access (see step 2) and the public key, and they run:

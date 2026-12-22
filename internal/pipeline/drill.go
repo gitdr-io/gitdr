@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -58,6 +59,15 @@ import (
 // source listed none, and none in B (gitexec.BundleAll), so neither join compares one, and a clone
 // of it that checks nothing out is not a mismatch: HEAD is compared exactly when the copy recorded
 // it. Changed in v0.1.23, before which such a repository had no good copy to drill.
+//
+// # Which copies it restores
+//
+// Every one the drilled manifest relies on. A repository that run copied has its copy there. One it
+// skipped, because nothing had changed or because it had been copied earlier that day, relies on a
+// copy an earlier run made, and the drill finds that run's manifest, checks its signature and
+// restores the copy by what it records. A copy it cannot find, or whose manifest does not verify,
+// is a failed repository. Up to v0.1.27 a skipped repository was left out, so on a night when
+// nothing changed the drill restored nothing and exited 0.
 //
 // # What it does not prove
 //
@@ -110,10 +120,10 @@ type DrillRequest struct {
 	Owner       string
 	// Sample caps how many repositories are restored. Zero means all of them.
 	//
-	// A partial drill is honest about being one: the report records how many were eligible and
-	// how many were tried, so nobody can read a ten-repository sample as a thousand-repository
-	// guarantee. Repositories are chosen in slug order, so a sample is reproducible rather
-	// than a different ten every time.
+	// A partial drill is honest about being one: the report records how many were eligible, how
+	// many were tried and how they were picked, so nobody can read a ten-repository sample as a
+	// thousand-repository guarantee. Repositories are chosen in slug order, so a sample is
+	// reproducible rather than a different ten every time, and the rest are never tried by it.
 	Sample int
 	// WorkDir is where repositories are restored. Each is removed as soon as it is compared;
 	// a drill of a large organisation would otherwise need the whole estate on disk at once.
@@ -134,13 +144,23 @@ type DrillReport struct {
 	StartedAt      time.Time `json:"startedAt"`
 	FinishedAt     time.Time `json:"finishedAt"`
 	Status         string    `json:"status"`
-	// Eligible is how many repositories the manifest records a successful copy for; Drilled
-	// is how many this report actually restored. They differ when Sample is set, and a reader
-	// must be able to see that without reading the repo list.
-	Eligible int         `json:"eligible"`
-	Drilled  int         `json:"drilled"`
-	Repos    []DrillRepo `json:"repos"`
+	// Eligible is how many repositories the manifest says are protected, by a copy the run made or
+	// by an earlier one it relied on; Drilled is how many of them this drill tried to restore.
+	// They differ when Sample is set, and a reader must be able to see that without reading the
+	// repo list. A repository the run failed, or one with no commits, has no copy to restore and is
+	// in neither.
+	Eligible int `json:"eligible"`
+	Drilled  int `json:"drilled"`
+	// SampledBy says how the drilled repositories were picked when they are not all of them:
+	// SampleSlugOrder. Absent when every eligible one was drilled, and in the samples of v0.1.27 and
+	// earlier, which were in slug order too.
+	SampledBy string      `json:"sampledBy,omitempty"`
+	Repos     []DrillRepo `json:"repos"`
 }
+
+// SampleSlugOrder is DrillReport.SampledBy for a sample of the first repositories in slug order: the
+// same ones every time.
+const SampleSlugOrder = "slug-order"
 
 // DrillResult is a drill's report and where it was stored.
 //
@@ -160,6 +180,13 @@ type DrillRepo struct {
 	Slug   string `json:"slug"`
 	Status string `json:"status"` // success | failed
 	Error  string `json:"error,omitempty"`
+
+	// CopyManifestKey is the manifest of the run that made the copy, when that is not the manifest
+	// the report is about: the drilled run skipped the repository and relied on an earlier copy.
+	// The copy was held to that manifest's signature, checksums and refs, and it is the key
+	// `restore -manifest` takes for this repository. Absent when the drilled manifest holds the
+	// copy itself, and when the drill found no copy it could restore.
+	CopyManifestKey string `json:"copyManifestKey,omitempty"`
 
 	// SourceRefs is how many refs the signed manifest says the source advertised. Zero for a
 	// copy made by a pre-v3 gitdr, where the drill can still prove the bundle restores and
@@ -198,21 +225,14 @@ func Drill(ctx context.Context, d DrillDeps, req DrillRequest) (*DrillResult, er
 		return nil, err
 	}
 
+	copies := newDrillCopies(d, key, m, log)
 	eligible := make([]RepoEntry, 0, len(m.Repos))
 	for _, e := range m.Repos {
-		// A skipped repository has no artifact in this run; the copy it relies on belongs to
-		// an earlier one and is that run's to drill. Drilling it here would report a missing
-		// bundle as a failure of a backup that is fine.
-		if e.Status == StatusSuccess {
+		if copies.protected(ctx, e) {
 			eligible = append(eligible, e)
 		}
 	}
 	sort.Slice(eligible, func(i, j int) bool { return eligible[i].Slug < eligible[j].Slug })
-
-	chosen := eligible
-	if req.Sample > 0 && req.Sample < len(chosen) {
-		chosen = chosen[:req.Sample]
-	}
 
 	report := &DrillReport{
 		Schema:         DrillSchema,
@@ -222,12 +242,25 @@ func Drill(ctx context.Context, d DrillDeps, req DrillRequest) (*DrillResult, er
 		ManifestSigned: signed,
 		StartedAt:      started,
 		Eligible:       len(eligible),
-		Drilled:        len(chosen),
 	}
+	chosen := eligible
+	if req.Sample > 0 && req.Sample < len(chosen) {
+		chosen = chosen[:req.Sample]
+		report.SampledBy = SampleSlugOrder
+	}
+	report.Drilled = len(chosen)
 
 	allOK := true
 	for _, entry := range chosen {
-		res := drillOne(ctx, d, req, key, m, signed, entry, log)
+		var res DrillRepo
+		if made, err := copies.of(ctx, entry); err != nil {
+			res = DrillRepo{Slug: entry.Slug, Status: StatusFailed, Error: err.Error(), SourceRefs: len(entry.Refs)}
+		} else {
+			res = drillOne(ctx, d, req, made, m, signed, log)
+			if made.manifestKey != key {
+				res.CopyManifestKey = made.manifestKey
+			}
+		}
 		if res.Status != StatusSuccess {
 			allOK = false
 		}
@@ -267,7 +300,118 @@ var (
 	ErrReportNotStored = errors.New("store drill report")
 )
 
-func drillOne(ctx context.Context, d DrillDeps, req DrillRequest, manifestKey string, m *Manifest, signed bool, entry RepoEntry, log *slog.Logger) DrillRepo {
+// drillCopies finds the copy each entry of the drilled manifest relies on.
+type drillCopies struct {
+	key    string // the drilled manifest
+	m      *Manifest
+	search *copySearch
+}
+
+func newDrillCopies(d DrillDeps, key string, m *Manifest, log *slog.Logger) *drillCopies {
+	skipped := map[string]RepoEntry{}
+	for _, e := range m.Repos {
+		if e.Status == StatusSkipped {
+			skipped[e.Slug] = e
+		}
+	}
+	// An earlier manifest holds the refs of every repository its run covered, and all this needs of
+	// it is the copies the drilled run relied on. Their refs are the ones the drilled manifest
+	// carries, so they are held once, and a drill of a large organisation takes about the memory of
+	// the manifest it drills however many runs its copies come from.
+	c := &drillCopies{key: key, m: m}
+	c.search = newCopySearch(d.Dest, d.PublicKey, log, func(e RepoEntry) (RepoEntry, bool) {
+		skip, ok := skipped[e.Slug]
+		if !ok {
+			return e, false
+		}
+		if skip.CopiedAt != nil && (e.Status != StatusSuccess || e.CopiedAt == nil || !e.CopiedAt.Equal(*skip.CopiedAt)) {
+			return withoutRefs(e), true
+		}
+		if slices.Equal(e.Refs, skip.Refs) {
+			e.Refs = skip.Refs
+		}
+		return e, true
+	})
+	// The drilled manifest has been read, and it holds no copy of a repository it skipped.
+	c.search.loaded[key] = &searchedManifest{finishedAt: m.FinishedAt}
+	return c
+}
+
+// protected reports whether the manifest says there is a copy of this repository to restore: one the
+// run made, or one it skipped the repository on.
+//
+// A repository with no commits has metadata and no history, so there is nothing to restore. A run
+// says so the first time that day. A rerun says only that the repository was already backed up,
+// with no copiedAt, and up to v0.1.20 every rerun said it that way of every repository, so the
+// first run's manifest tells the two apart. A skip nothing explains is taken for a copy, and fails
+// if there is none.
+func (c *drillCopies) protected(ctx context.Context, e RepoEntry) bool {
+	switch {
+	case e.Status == StatusSuccess:
+		return true
+	case e.Status != StatusSkipped || e.Reason == ReasonEmpty:
+		return false
+	case e.CopiedAt != nil:
+		return true
+	}
+	_, found, _, err := c.find(ctx, e)
+	return err != nil || found == nil || found.entry.Reason != ReasonEmpty
+}
+
+// of returns the copy this entry relies on, with the manifest of the run that made it, or why there
+// is none the drill can stand behind.
+func (c *drillCopies) of(ctx context.Context, e RepoEntry) (recordedCopy, error) {
+	if e.Status == StatusSuccess {
+		return recordedCopy{manifestKey: c.key, finishedAt: c.m.FinishedAt, entry: e}, nil
+	}
+	copied := "made earlier that day"
+	if e.CopiedAt != nil {
+		copied = "made at " + e.CopiedAt.UTC().Format(time.RFC3339)
+	}
+	dirs, found, rep, err := c.find(ctx, e)
+	switch {
+	case err != nil:
+		return recordedCopy{}, fmt.Errorf("the run skipped it and relies on the copy %s; looking for the manifest that records it failed: %w", copied, err)
+	case found == nil:
+		why := ""
+		switch {
+		case rep.named != nil:
+			why = fmt.Sprintf("; %s records it as %s", rep.namedIn, rep.named.Status)
+		case rep.firstPassed != nil:
+			why = fmt.Sprintf("; %d could not be relied on, the first because %v", rep.passed, rep.firstPassed)
+		}
+		return recordedCopy{}, fmt.Errorf("the run skipped it and relies on the copy %s, and no manifest that verifies records that copy: looked at %d under %s/%s",
+			copied, rep.seen, strings.Join(dirs, "/, "), why)
+	case len(e.Refs) > 0 && !sameRefs(entriesToRefs(e.Refs), entriesToRefs(found.entry.Refs)):
+		return recordedCopy{}, fmt.Errorf("the run skipped it as unchanged, but %s and the manifest that records the copy, %s, list different refs for it", c.key, found.manifestKey)
+	}
+	return *found, nil
+}
+
+// find looks for the copy a skipped entry relies on, and returns where it looked.
+func (c *drillCopies) find(ctx context.Context, e RepoEntry) ([]string, *recordedCopy, copySearchReport, error) {
+	i := strings.LastIndex(e.Slug, "/")
+	if i < 0 {
+		return nil, nil, copySearchReport{}, fmt.Errorf("unreadable slug %q", e.Slug)
+	}
+	host, owner, name := c.m.Source.Host, e.Slug[:i], e.Slug[i+1:]
+	dirs := copyDirs(path.Dir(c.key), host, owner)
+	if e.CopiedAt != nil {
+		found, rep, err := c.search.madeAt(ctx, dirs, e.Slug, *e.CopiedAt, c.m.FinishedAt)
+		return dirs, found, rep, err
+	}
+	// A same-day rerun that does not say when the copy was made. It found it under the date the
+	// run started, which is how a restore by date finds it.
+	bundleKey, _, _ := artifactKeys(host, owner, name, c.m.StartedAt.UTC().Format("2006-01-02"))
+	metaKey := path.Join(path.Dir(bundleKey), name+".meta.json")
+	found, rep, err := c.search.find(ctx, dirs, c.m.StartedAt.UTC(), e.Slug, []string{bundleKey, metaKey}, c.m.FinishedAt)
+	return dirs, found, rep, err
+}
+
+// drillOne restores one copy and compares what came back. made is the copy and the manifest of the
+// run that made it: the drilled one, or an earlier one the drilled run relied on.
+func drillOne(ctx context.Context, d DrillDeps, req DrillRequest, made recordedCopy, m *Manifest, signed bool, log *slog.Logger) DrillRepo {
+	entry := made.entry
 	out := DrillRepo{Slug: entry.Slug, Status: StatusSuccess, SourceRefs: len(entry.Refs)}
 
 	host, owner, name, date, err := locate(m, entry)
@@ -277,20 +421,20 @@ func drillOne(ctx context.Context, d DrillDeps, req DrillRequest, manifestKey st
 		return out
 	}
 
-	// Each repository is judged by the manifest this drill is about, verified once before
-	// anything was restored, and not by whichever manifest of that date a restore finds
-	// first. Looking again cost a listing and a verified fetch of every manifest of the day,
-	// per repository.
+	// Each repository is judged by the manifest of the run that made its copy, verified once
+	// before anything was restored from it, and not by whichever manifest of that date a restore
+	// finds first. Looking again cost a listing and a verified fetch of every manifest of the
+	// day, per repository.
 	//
-	// What passes here is what `gitdr restore -manifest <this manifest> -repo <slug>` restores:
+	// What passes here is what `gitdr restore -manifest <that manifest> -repo <slug>` restores:
 	// the same verified manifest, the same entry, the same checks.
 	var verified *restoreChecks
 	if signed {
 		bundleKey, _, lfsKey := artifactKeys(host, owner, name, date)
-		c := recordedChecks(manifestKey, d.PublicKey, entry, bundleKey, lfsKey)
+		c := recordedChecks(made.manifestKey, d.PublicKey, entry, bundleKey, lfsKey)
 		if c.bundleSHA == "" {
 			out.Status = StatusFailed
-			out.Error = fmt.Sprintf("the manifest %s records no bundle at %s", manifestKey, bundleKey)
+			out.Error = fmt.Sprintf("the manifest %s records no bundle at %s", made.manifestKey, bundleKey)
 			return out
 		}
 		verified = &c

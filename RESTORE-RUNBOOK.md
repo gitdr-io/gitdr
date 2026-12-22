@@ -73,8 +73,9 @@ The manifest has to verify before gitdr believes any of it, and every artifact i
 against it. The host and date come from the manifest, so `--host` and `--date` are refused next
 to `--manifest`. `--repo` is the repository's slug as the manifest records it, and it splits at
 the last slash: `--repo acme/platform/api` is the project `api` in the GitLab group
-`acme/platform`. This is also the form for a repository a drill passed: the drill report names
-the manifest it drilled, and the restore of that manifest is the one the drill ran.
+`acme/platform`. This is also the form for a repository a drill passed. Give it the repository's
+`copyManifestKey` from the drill report, or the report's `manifestKey` when the repository has
+none, and the restore is the one the drill ran.
 
 Without `--manifest`, give the host and the date of the copy:
 
@@ -195,7 +196,8 @@ before it trusts any of it.
 
 A repository the run skipped has no copy in that run. Its `reason` says why, and
 `unchanged since <date>` says when the copy it relies on was made. Restore that copy with the
-manifest of the run that made it. Restore is independent per repo, so it parallelizes safely.
+manifest of the run that made it, which a drill report of this run names as the repository's
+`copyManifestKey`. Restore is independent per repo, so it parallelizes safely.
 
 ## What restores faithfully, and what doesn't
 

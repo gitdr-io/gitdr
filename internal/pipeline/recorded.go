@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -79,6 +80,11 @@ type recordedCopy struct {
 type copySearchReport struct {
 	seen   int // manifests looked at
 	passed int // of those, the ones that could not be read or were refused
+	// firstPassed is why the first of the passed ones was passed over.
+	firstPassed error
+	// unread is the first passed one the store did not hand over. Such a search has not shown that
+	// no manifest records the copy, where one that refused what it read has.
+	unread error
 	// tooLarge counts the passed ones that were past the cap, and largest is the first of them.
 	tooLarge int
 	largest  *manifestTooLarge
@@ -88,20 +94,50 @@ type copySearchReport struct {
 	namedIn string
 }
 
+// pass counts a manifest that was passed over because of err.
+func (rep *copySearchReport) pass(err error) {
+	rep.passed++
+	if rep.firstPassed == nil {
+		rep.firstPassed = err
+	}
+	var large *manifestTooLarge
+	if errors.As(err, &large) {
+		if rep.tooLarge == 0 {
+			rep.largest = large
+		}
+		rep.tooLarge++
+		return
+	}
+	var refused *manifestRefused
+	if rep.unread == nil && !errors.As(err, &refused) {
+		rep.unread = err
+	}
+}
+
 // copySearch finds the manifest that records a copy, and keeps what it read for the next
 // question. A restore asks once. A same-day rerun asks for every repository with objects under
-// the date, and finds most of them in the same one or two manifests, so each listing and each
-// manifest is read once per run.
+// the date, a drill and the next run for every one that did not change, and each finds most of them
+// in the same few manifests, so each listing and each manifest is read once per run.
 type copySearch struct {
 	dst dest.Destination
 	pub ed25519.PublicKey // nil: a manifest's signature is not checked
 	log *slog.Logger
-	// keep says which repositories' entries are worth keeping, by slug; nil keeps all of them.
-	keep func(slug string) bool
+	// keep is what is worth keeping of an entry, and whether anything is; nil keeps every entry
+	// whole. Refs are most of a manifest, so a caller that reads several drops those it will not use.
+	keep func(RepoEntry) (RepoEntry, bool)
 
 	mu       sync.Mutex
 	listings map[string][]dest.Object
+	filed    map[string][]filedManifest
 	loaded   map[string]*searchedManifest
+}
+
+// filedManifest is a manifest as a listing shows it.
+type filedManifest struct {
+	key      string
+	size     int64
+	finished time.Time // when its name says its run finished
+	unsigned bool      // the listing has no signature beside it, and the search needs one
 }
 
 // searchedManifest is what a search kept of one manifest.
@@ -111,11 +147,20 @@ type searchedManifest struct {
 	entries    map[string]RepoEntry // the kept repositories' entries, by slug
 }
 
-func newCopySearch(d dest.Destination, pub ed25519.PublicKey, log *slog.Logger, keep func(string) bool) *copySearch {
+func newCopySearch(d dest.Destination, pub ed25519.PublicKey, log *slog.Logger, keep func(RepoEntry) (RepoEntry, bool)) *copySearch {
 	return &copySearch{
 		dst: d, pub: pub, log: orDefault(log), keep: keep,
-		listings: map[string][]dest.Object{}, loaded: map[string]*searchedManifest{},
+		listings: map[string][]dest.Object{}, filed: map[string][]filedManifest{}, loaded: map[string]*searchedManifest{},
 	}
+}
+
+// withoutRefs is e without its refs. An entry with no copiedAt keeps them, because having them is
+// what dates it (copiedAtOf).
+func withoutRefs(e RepoEntry) RepoEntry {
+	if e.CopiedAt != nil {
+		e.Refs = nil
+	}
+	return e
 }
 
 // find returns the copy of slug a manifest records at one of keys, or nil when none does.
@@ -150,16 +195,9 @@ func (s *copySearch) find(ctx context.Context, dirs []string, day time.Time, slu
 					}
 				}
 				rep.seen++
-				m := s.load(ctx, key, sizes[key])
+				m := s.load(ctx, filedManifest{key: key, size: sizes[key]})
 				if m.err != nil {
-					rep.passed++
-					var large *manifestTooLarge
-					if errors.As(m.err, &large) {
-						if rep.tooLarge == 0 {
-							rep.largest = large
-						}
-						rep.tooLarge++
-					}
+					rep.pass(m.err)
 					continue
 				}
 				e, ok := m.entries[slug]
@@ -186,6 +224,97 @@ func (s *copySearch) find(ctx context.Context, dirs []string, day time.Time, slu
 	return nil, rep, nil
 }
 
+// maxManifestsPerCopy is how many manifests of one directory madeAt looks at for one copy.
+const maxManifestsPerCopy = 50
+
+// madeAt returns the copy of slug made at copiedAt, the moment a skip carries forward, from the
+// manifest of the run that made it, or nil when none records it.
+//
+// It is find for a caller that knows when the copy was made and not where it is filed: the same
+// loader, the same passing over, and a copy is a success, as there. A run names its manifest for
+// the moment it finished, so the one that made the copy is the first named at or after copiedAt,
+// or close behind it when other jobs filed theirs while it ran. Read oldest first from there, the
+// copy is found in one read however many runs there have been since.
+//
+// The walk of a directory ends at a run that relied on the same copy. That run had read the
+// manifest that records it, so no later one can be it. It also ends after maxManifestsPerCopy, and
+// at notAfter, when the run that asks finished.
+func (s *copySearch) madeAt(ctx context.Context, dirs []string, slug string, copiedAt, notAfter time.Time) (*recordedCopy, copySearchReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var rep copySearchReport
+	from := copiedAt.UTC().Truncate(time.Second) // a name has no fraction of a second
+	for _, dir := range dirs {
+		filed, err := s.filedIn(ctx, dir)
+		if err != nil {
+			return nil, rep, fmt.Errorf("list manifests under %s/: %w", dir, err)
+		}
+		first, _ := slices.BinarySearchFunc(filed, from, func(f filedManifest, at time.Time) int { return f.finished.Compare(at) })
+		for i, f := range filed[first:] {
+			if i == maxManifestsPerCopy || f.finished.After(notAfter) {
+				break
+			}
+			rep.seen++
+			m := s.load(ctx, f)
+			if m.err != nil {
+				rep.pass(m.err)
+				continue
+			}
+			e, ok := m.entries[slug]
+			if !ok {
+				continue
+			}
+			if at := copiedAtOf(e, m.finishedAt); at == nil || !at.Equal(copiedAt) {
+				continue
+			}
+			if e.Status == StatusSuccess {
+				return &recordedCopy{manifestKey: f.key, finishedAt: m.finishedAt, entry: e}, rep, nil
+			}
+			break
+		}
+	}
+	return nil, rep, nil
+}
+
+// copyDirs is where the manifest of a copy that a run relies on can be filed: own, where the run
+// files its manifest and found the previous ones, and then everywhere a restore would look for a
+// repository of owner's. A same-day rerun can rely on a copy that a job over fewer repositories
+// made, whose manifest is filed deeper.
+func copyDirs(own, host, owner string) []string {
+	dirs := []string{own}
+	for _, dir := range manifestSearchDirs(host, owner) {
+		if dir != own {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
+// filedIn is the manifests filed directly in dir, oldest first, listed once per search. One whose
+// name is not a time is left out, as the loader would refuse it. Called with s.mu held.
+func (s *copySearch) filedIn(ctx context.Context, dir string) ([]filedManifest, error) {
+	if filed, ok := s.filed[dir]; ok {
+		return filed, nil
+	}
+	objs, err := s.dst.List(ctx, dir+"/")
+	if err != nil {
+		return nil, err
+	}
+	sizes := listedSizes(objs)
+	var filed []filedManifest
+	for _, key := range slices.Backward(filedManifests(objs, dir)) {
+		at, err := time.Parse(manifestStamp, strings.TrimSuffix(path.Base(key), manifestSuffix))
+		if err != nil {
+			continue
+		}
+		_, signed := sizes[key+".sig"]
+		filed = append(filed, filedManifest{key: key, size: sizes[key], finished: at, unsigned: s.pub != nil && !signed})
+	}
+	s.filed[dir] = filed
+	return filed, nil
+}
+
 // list is the destination's listing of prefix, read once per search. Called with s.mu held.
 func (s *copySearch) list(ctx context.Context, prefix string) ([]dest.Object, error) {
 	if objs, ok := s.listings[prefix]; ok {
@@ -199,20 +328,26 @@ func (s *copySearch) list(ctx context.Context, prefix string) ([]dest.Object, er
 	return objs, nil
 }
 
-// load reads the manifest at key once per search, with the loader's checks, and keeps the entries
-// of the repositories the search keeps and nothing else. size is what the listing said of it, and
-// one past the cap is refused before it is fetched. Called with s.mu held.
-func (s *copySearch) load(ctx context.Context, key string, size int64) *searchedManifest {
-	if m, ok := s.loaded[key]; ok {
+// load reads the manifest f once per search, with the loader's checks, and keeps what the search
+// keeps of its entries and nothing else. One the listing already rules out, because it is past the
+// cap or has no signature, is refused before it is fetched. Called with s.mu held.
+func (s *copySearch) load(ctx context.Context, f filedManifest) *searchedManifest {
+	if m, ok := s.loaded[f.key]; ok {
 		return m
 	}
 	entries := map[string]RepoEntry{}
-	err := oversized(key, size)
+	err := oversized(f.key, f.size)
+	if err == nil && f.unsigned {
+		err = refuseManifest("manifest %s has no signature stored beside it", f.key)
+	}
 	var head manifestHead
 	if err == nil {
-		head, err = readManifestEntries(ctx, s.dst, s.pub, key, func(e RepoEntry) {
-			if s.keep != nil && !s.keep(e.Slug) {
-				return
+		head, err = readManifestEntries(ctx, s.dst, s.pub, f.key, func(e RepoEntry) {
+			if s.keep != nil {
+				var ok bool
+				if e, ok = s.keep(e); !ok {
+					return
+				}
 			}
 			// One entry per repository is what a run writes. A second is not believed over the
 			// first.
@@ -224,8 +359,8 @@ func (s *copySearch) load(ctx context.Context, key string, size int64) *searched
 	out := &searchedManifest{finishedAt: head.FinishedAt, entries: entries}
 	if err != nil {
 		out = &searchedManifest{err: err}
-		s.log.Warn("skipping a manifest that cannot be relied on", "manifest", key, "err", err)
+		s.log.Warn("skipping a manifest that cannot be relied on", "manifest", f.key, "err", err)
 	}
-	s.loaded[key] = out
+	s.loaded[f.key] = out
 	return out
 }

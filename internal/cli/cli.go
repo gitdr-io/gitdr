@@ -31,7 +31,7 @@ Commands:
   backup    Back up repositories to immutable storage
   restore   Restore a repository from a backup bundle
   verify    Verify a run-manifest signature and artifact checksums
-  drill     Restore the backups and prove they carry the history they claim
+  drill     Restore every copy a run relies on and prove it carries the history it claims
   doctor    Check config, credentials, connectivity, and the WORM lock
 
 Run "gitdr <command> -h" for command-specific flags.`
