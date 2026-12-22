@@ -278,7 +278,7 @@ func TestTheDrillSummarySaysWhatWasTried(t *testing.T) {
 			name: "everything, copied that night", eligible: 2,
 			repos:   []pipeline.DrillRepo{ok("a/1", ""), ok("a/2", "")},
 			want:    []string{"all 2 repositories restored"},
-			mustNot: []string{"earlier run", "sample"},
+			mustNot: []string{"earlier run", "sample", "LFS"},
 		},
 		{
 			name: "some of it copied by earlier runs", eligible: 3,
@@ -291,6 +291,19 @@ func TestTheDrillSummarySaysWhatWasTried(t *testing.T) {
 			repos:   []pipeline.DrillRepo{ok("a/1", ""), ok("a/2", "")},
 			want:    []string{"2 of 1000 repositories restored", "the first 2 in slug order", "998 not tried"},
 			mustNot: []string{"earlier run"},
+		},
+		{
+			name: "one copy without an object the source did not have", eligible: 2,
+			repos:   []pipeline.DrillRepo{ok("a/1", ""), {Slug: "a/2", Status: pipeline.StatusSuccess, LFSObjectsMissing: 1}},
+			want:    []string{"all 2 repositories restored", "note: 1 LFS object is missing from the copy of a/2, because the source did not have it when it was copied\n"},
+			mustNot: []string{"earlier run", "sample", "FAIL"},
+		},
+		{
+			name: "two copies without some", eligible: 3,
+			repos: []pipeline.DrillRepo{
+				ok("a/1", ""), {Slug: "a/2", Status: pipeline.StatusSuccess, LFSObjectsMissing: 1}, {Slug: "a/3", Status: pipeline.StatusSuccess, LFSObjectsMissing: 40},
+			},
+			want: []string{"note: 41 LFS objects are missing from the copies of 2 repositories, because the source did not have them when they were copied; the first is a/2\n"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

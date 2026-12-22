@@ -33,6 +33,10 @@ type VerifyResult struct {
 	ArtifactsChecked int      `json:"artifactsChecked"`
 	ArtifactsOK      int      `json:"artifactsOk"`
 	Failures         []string `json:"failures,omitempty"`
+	// SourceLacked says which copies lack LFS objects because the source did not have them, in one
+	// line, "" when none does. Not a failure, and out of the JSON like RestoreResult.Verification:
+	// the manifest names each object.
+	SourceLacked string `json:"-"`
 }
 
 // Verify checks the manifest's Ed25519 signature, then re-reads every referenced
@@ -91,6 +95,14 @@ func verifyWithin(ctx context.Context, d VerifyDeps, manifestKey string, limit i
 		return res, fmt.Errorf("%s is a %s document, not a manifest: verify checks manifests, and counting its zero artifacts as a pass would be a green over a document this command cannot read", manifestKey, m.Schema)
 	}
 
+	var lacked sourceLacked
+	for _, e := range m.Repos {
+		lacked.add(e.Slug, len(e.LFSMissing))
+	}
+	if res.SourceLacked = lacked.String(); lacked.copies > 0 {
+		log.Warn("copies this manifest relies on lack LFS objects, because the source did not have them",
+			"manifest", manifestKey, "missing", lacked.objects, "copies", lacked.copies, "first", lacked.first)
+	}
 	checks := readBack(ctx, d.Dest, m.Repos, d.Concurrency)
 	res.ArtifactsChecked = len(checks)
 	for _, c := range checks {

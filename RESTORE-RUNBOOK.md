@@ -164,6 +164,26 @@ back, and that case fails with `came back as git-lfs pointers` and says the cont
 backed up. The restored tree stays in `--out`. The files' content is not in the bucket; get it
 from the source, if it still exists, and turn LFS on for the next backup.
 
+**A file the source had no content for stays a pointer.** An LFS object can be missing at the source,
+lost there or never pushed, and the copy is then made without it. The signed manifest names it, so a
+restore with `manifest.publicKeyPath` set succeeds and says how many files are pointers for that
+reason. To see which objects they are:
+
+```sh
+jq -r '.repos[] | select(.slug == "acme/api") | .lfsMissing[]? | "\(.oid) \(.copiedAt // "no copy has it")"' manifest.json
+```
+
+A time after the id means the source had the object once, and it is the time of the newest copy that
+has it. Restore that copy by its date, which is the day of that time, or the day before when its run
+went past midnight UTC. Then give the object back to the source from the restored tree, and the next
+backup has it again:
+
+```sh
+git lfs push --object-id https://github.com/acme/api.git <oid>
+```
+
+*After v0.1.27. Up to then such a repository failed.*
+
 ## 5. Re-home to a new VCS
 
 Point the restored repo at a fresh remote and push everything:

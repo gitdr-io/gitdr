@@ -83,6 +83,9 @@ import (
 // Not LFS content off the checked-out tree. Restore fails on a git-lfs pointer left in the
 // working tree at HEAD, and a pointer that exists only on another branch or in history is not
 // read.
+//
+// Not LFS objects the source itself did not have when the copy was made. The manifest names them, a
+// pointer to one does not fail the restore, and the report counts them (lfsmissing.go).
 
 // DrillSchema is the versioned identifier of the drill-report contract. Like the manifest, this
 // is a stable public contract: an auditor's tooling reads it, and changing it needs a version
@@ -158,6 +161,16 @@ type DrillReport struct {
 	Repos     []DrillRepo `json:"repos"`
 }
 
+// SourceLacked says which of the drilled copies lack LFS objects because the source did not have
+// them, in one line, "" when none does.
+func (r *DrillReport) SourceLacked() string {
+	var lacked sourceLacked
+	for _, repo := range r.Repos {
+		lacked.add(repo.Slug, repo.LFSObjectsMissing)
+	}
+	return lacked.String()
+}
+
 // SampleSlugOrder is DrillReport.SampledBy for a sample of the first repositories in slug order: the
 // same ones every time.
 const SampleSlugOrder = "slug-order"
@@ -204,6 +217,10 @@ type DrillRepo struct {
 	SourceMatch *bool `json:"sourceMatch,omitempty"`
 	// Mismatches name what did not line up, in ref order, so the first one named is stable.
 	Mismatches []string `json:"mismatches,omitempty"`
+	// LFSObjectsMissing is how many LFS objects the manifest of this copy says the source did not
+	// have, which that manifest names. The drill does not fail over them. Absent when it names none,
+	// which is true of every report written before the field was.
+	LFSObjectsMissing int `json:"lfsObjectsMissing,omitempty"`
 }
 
 // Drill restores repositories from a signed manifest and proves what came back. The result is
@@ -412,7 +429,7 @@ func (c *drillCopies) find(ctx context.Context, e RepoEntry) ([]string, *recorde
 // run that made it: the drilled one, or an earlier one the drilled run relied on.
 func drillOne(ctx context.Context, d DrillDeps, req DrillRequest, made recordedCopy, m *Manifest, signed bool, log *slog.Logger) DrillRepo {
 	entry := made.entry
-	out := DrillRepo{Slug: entry.Slug, Status: StatusSuccess, SourceRefs: len(entry.Refs)}
+	out := DrillRepo{Slug: entry.Slug, Status: StatusSuccess, SourceRefs: len(entry.Refs), LFSObjectsMissing: len(entry.LFSMissing)}
 
 	host, owner, name, date, err := locate(m, entry)
 	if err != nil {
@@ -429,7 +446,10 @@ func drillOne(ctx context.Context, d DrillDeps, req DrillRequest, made recordedC
 	// What passes here is what `gitdr restore -manifest <that manifest> -repo <slug>` restores:
 	// the same verified manifest, the same entry, the same checks.
 	var verified *restoreChecks
-	if signed {
+	var unverified *RepoEntry
+	if !signed {
+		unverified = &entry
+	} else {
 		bundleKey, _, lfsKey := artifactKeys(host, owner, name, date)
 		c := recordedChecks(made.manifestKey, d.PublicKey, entry, bundleKey, lfsKey)
 		if c.bundleSHA == "" {
@@ -456,8 +476,9 @@ func drillOne(ctx context.Context, d DrillDeps, req DrillRequest, made recordedC
 		PublicKey: d.PublicKey, Logger: log,
 	}, RestoreRequest{
 		Host: host, Owner: owner, Name: name, Date: date,
-		OutDir:   path.Join(dir, name),
-		verified: verified,
+		OutDir:     path.Join(dir, name),
+		verified:   verified,
+		unverified: unverified,
 	})
 	if err != nil {
 		out.Status = StatusFailed

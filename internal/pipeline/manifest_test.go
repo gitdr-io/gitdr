@@ -140,6 +140,29 @@ func TestV2ManifestStillCanonicalisesToItsSignedBytes(t *testing.T) {
 	}
 }
 
+// lfsMissing joined v5 as an optional field: what it looks like when there is something to name, and
+// nothing at all when there is not, or no manifest from before it would canonicalise to the bytes it
+// was signed over.
+func TestLFSMissingInTheManifest(t *testing.T) {
+	entry := pipeline.RepoEntry{Slug: "octo/hello", Status: pipeline.StatusSuccess}
+	without, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"slug":"octo/hello","status":"success"}`; string(without) != want {
+		t.Errorf("an entry with nothing missing = %s\nwant %s", without, want)
+	}
+	last := time.Date(2026, 12, 21, 1, 2, 3, 0, time.UTC)
+	entry.LFSMissing = []pipeline.MissingLFS{{OID: "ab", Size: 0}, {OID: "cd", Size: 1 << 40, CopiedAt: &last}}
+	with, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"slug":"octo/hello","status":"success","lfsMissing":[{"oid":"ab","size":0},{"oid":"cd","size":1099511627776,"copiedAt":"2026-12-21T01:02:03Z"}]}`; string(with) != want {
+		t.Errorf("an entry with objects missing = %s\nwant %s", with, want)
+	}
+}
+
 // copiedAt must vanish when it is unset, or v2 stops verifying.
 //
 // `omitempty` does nothing on a `time.Time`, because a struct is never empty to encoding/json.

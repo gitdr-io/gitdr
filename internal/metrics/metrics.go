@@ -19,11 +19,11 @@ type Writer struct{ path string }
 // New returns a Writer for the given textfile-collector path ("" = disabled).
 func New(path string) *Writer { return &Writer{path: path} }
 
-// WriteSuccess records the last-successful-run timestamp and protected-repo count,
-// writing the file atomically (temp + rename) so the collector never reads a partial
-// file. Call only after a fully successful run, so a failure leaves the value stale
-// and DR alerting fires.
-func (w *Writer) WriteSuccess(repos int) error {
+// WriteSuccess records the last-successful-run timestamp, the protected-repo count and how many LFS
+// objects the source did not have for those repositories, writing the file atomically (temp + rename)
+// so the collector never reads a partial file. Call only after a fully successful run, so a failure
+// leaves the value stale and DR alerting fires.
+func (w *Writer) WriteSuccess(repos, lfsMissing int) error {
 	if w.path == "" {
 		return nil
 	}
@@ -34,6 +34,9 @@ func (w *Writer) WriteSuccess(repos int) error {
 	b.WriteString("# HELP gitdr_repos_backed_up Repositories protected by the last successful run.\n")
 	b.WriteString("# TYPE gitdr_repos_backed_up gauge\n")
 	fmt.Fprintf(&b, "gitdr_repos_backed_up %d\n", repos)
+	b.WriteString("# HELP gitdr_lfs_objects_missing LFS objects the source did not have, so the copies of the last successful run lack them.\n")
+	b.WriteString("# TYPE gitdr_lfs_objects_missing gauge\n")
+	fmt.Fprintf(&b, "gitdr_lfs_objects_missing %d\n", lfsMissing)
 	return atomicWrite(w.path, b.String())
 }
 

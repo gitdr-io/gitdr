@@ -152,6 +152,27 @@ type RepoEntry struct {
 	// manifest including ones re-read from v2 — which changed their canonical bytes and made
 	// every already-signed manifest fail verification. Caught by the v2 round-trip test.
 	CopiedAt *time.Time `json:"copiedAt,omitempty"`
+	// The LFS objects this copy lacks because the source did not have them, sorted by id
+	// (lfsmissing.go). An entry that skipped the repository carries the ones the copy it relies on
+	// lacks.
+	//
+	// Absent from a success, it states one fact, that the source gave every LFS object it was asked
+	// for, and that is true of every manifest written before the field was: a repository with one
+	// missing failed. So it joined gitdr.manifest/v5 without a new version, by the rule in SPEC §11.
+	// Absent from a skip it says nothing. An engine up to v0.1.27 can rely on a copy a later one
+	// made, and leaves out what it does not know of.
+	LFSMissing []MissingLFS `json:"lfsMissing,omitempty"`
+}
+
+// MissingLFS is an LFS object the source did not have, as a pointer names it: the SHA-256 of its
+// content, and its size.
+type MissingLFS struct {
+	OID  string `json:"oid"`
+	Size int64  `json:"size"`
+	// When the newest copy that has the object was made: the copiedAt of that copy's own entry,
+	// carried from run to run for as long as the source lacks the object. The source had it once, and
+	// this is where it still is. Absent when the run knew of no such copy.
+	CopiedAt *time.Time `json:"copiedAt,omitempty"`
 }
 
 // RefEntry is one ref and the object it pointed at, as the source advertised it.

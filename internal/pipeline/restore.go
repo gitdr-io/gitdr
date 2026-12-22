@@ -56,6 +56,11 @@ type RestoreRequest struct {
 	// repository a listing plus a fetch and a verification of each manifest of that date.
 	// Unexported, so only this package can vouch for a manifest.
 	verified *restoreChecks
+
+	// unverified is this copy's entry in a manifest read without checking its signature. A drill with
+	// no public key sets it, and its report says that the manifest was not checked. All a restore
+	// takes from it is which LFS objects the source did not have.
+	unverified *RepoEntry
 }
 
 // artifactKeys names one repository's dated artifacts: the bundle, its checksum sidecar and
@@ -71,6 +76,11 @@ type RestoreResult struct {
 	SHA256    string `json:"sha256"`
 	OutDir    string `json:"outDir"`
 	Verified  bool   `json:"verified"`
+	// LFSObjectsMissing is how many LFS objects the signed manifest says the source did not have when
+	// this copy was made, 0 when it names none. Everything the copy has came back, and a file whose
+	// object is one of these came back as its pointer. Nil when no manifest was read, as in a restore
+	// without the public key.
+	LFSObjectsMissing *int `json:"lfsObjectsMissing,omitempty"`
 	// Verification says in plain words which integrity checks this restore ran, so a
 	// restore that was not checked against the signed manifest announces itself
 	// instead of looking identical to one that was. Deliberately kept out of the JSON:
@@ -125,6 +135,24 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 		log.Info("manifest verified", "manifest", checks.manifestKey)
 	}
 	bundleKey, shaKey, lfsKey := artifactKeys(req.Host, req.Owner, req.Name, req.Date)
+
+	// The LFS objects the source did not have when this copy was made (lfsmissing.go). A pointer to
+	// one of them is what the source had too, and any other pointer left in the tree is content the
+	// backup should have held. Without a manifest nothing tells the two apart, and both fail.
+	var lacks []MissingLFS
+	lacking := 0 // files that are pointers because of it
+	switch {
+	case checks != nil:
+		lacks = checks.lfsMissing
+	case req.unverified != nil:
+		lacks = req.unverified.LFSMissing
+	}
+	pointersLeft := func(format string, args ...any) (*RestoreResult, error) {
+		if checks == nil && req.unverified == nil {
+			log.Warn("without the signed manifest a restore cannot tell a file whose LFS object the source never had from one the backup should have; set manifest.publicKeyPath and it accepts the first kind")
+		}
+		return nil, fmt.Errorf(format, args...)
+	}
 
 	tmp, err := os.MkdirTemp("", "gitdr-restore-")
 	if err != nil {
@@ -291,15 +319,16 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 			// same reason the rest of this tool re-reads what it writes. Handing someone a
 			// 130-byte pointer where their file should be, and calling it a restore, is the
 			// failure this product exists to prevent.
-			remaining, err := lfsPointers(ctx, req.OutDir)
+			remaining, n, err := unexplainedPointers(ctx, req.OutDir, lacks)
 			if err != nil {
 				return nil, fmt.Errorf("lfs verify: %w", err)
 			}
 			if len(remaining) > 0 {
-				return nil, fmt.Errorf(
+				return pointersLeft(
 					"lfs restore incomplete: %d file(s) are still pointers, first is %q",
 					len(remaining), remaining[0])
 			}
+			lacking = n
 		} else {
 			// Fail closed. The objects were restored but the working tree still holds
 			// pointers, so this is a partial restore, and a warning an operator may not read
@@ -317,7 +346,7 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 		// With a key, "no archive" is the signed manifest's word, since a stored archive it does
 		// not record was refused above. Without one it is the listing's, and a listing that
 		// failed has not said there is none.
-		pointers, err := lfsPointers(ctx, req.OutDir)
+		pointers, n, err := unexplainedPointers(ctx, req.OutDir, lacks)
 		if err != nil {
 			return nil, fmt.Errorf("lfs verify: %w", err)
 		}
@@ -326,9 +355,10 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 				return nil, fmt.Errorf("%d file(s) came back as git-lfs pointers, first is %q, and looking for this backup's LFS archive (%s) failed: %w",
 					len(pointers), pointers[0], lfsKey, listErr)
 			}
-			return nil, fmt.Errorf("%d file(s) came back as git-lfs pointers, first is %q, and this backup holds no LFS archive (%s): the content of those files was not backed up. gitdr stores LFS objects only when backup.lfs is on and git-lfs is installed where the backup runs",
+			return pointersLeft("%d file(s) came back as git-lfs pointers, first is %q, and this backup holds no LFS archive (%s): the content of those files was not backed up. gitdr stores LFS objects only when backup.lfs is on and git-lfs is installed where the backup runs",
 				len(pointers), pointers[0], lfsKey)
 		}
+		lacking = n
 	}
 
 	res := &RestoreResult{BundleKey: bundleKey, SHA256: gotSHA, OutDir: req.OutDir, Verified: true, Refs: refs}
@@ -354,6 +384,13 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 	if !checkedOut {
 		res.Verification += "; " + nothingCheckedOut
 	}
+	if s := lackingSummary(len(lacks), lacking); s != "" {
+		res.Verification += "; " + s
+	}
+	if checks != nil {
+		n := len(lacks)
+		res.LFSObjectsMissing = &n
+	}
 	if checks == nil {
 		log.Warn("restore was not verified against the signed manifest; set manifest.publicKeyPath to verify restores",
 			"checked", res.Verification)
@@ -363,19 +400,21 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 	return res, nil
 }
 
-// restoreChecks are the checksums the signed manifest records for one restore.
+// restoreChecks are what the signed manifest records for one restore: its checksums, and the LFS
+// objects the source did not have.
 type restoreChecks struct {
 	manifestKey string
 	bundleSHA   string
-	lfsSHA      string            // empty when the manifest records no LFS tar for this repo
+	lfsSHA      string // empty when the manifest records no LFS tar for this repo
+	lfsMissing  []MissingLFS
 	pub         ed25519.PublicKey // the key the manifest was verified with
 }
 
 // recordedChecks is what a verified manifest's entry records for the artifacts at these keys:
 // the bundle's checksum, empty when it records no such bundle, and the LFS archive's, empty when
-// it records none.
+// it records none. The LFS objects the source did not have are the entry's.
 func recordedChecks(manifestKey string, pub ed25519.PublicKey, entry RepoEntry, bundleKey, lfsKey string) restoreChecks {
-	c := restoreChecks{manifestKey: manifestKey, pub: pub}
+	c := restoreChecks{manifestKey: manifestKey, pub: pub, lfsMissing: entry.LFSMissing}
 	for _, a := range entry.Artifacts {
 		switch a.Key {
 		case bundleKey:

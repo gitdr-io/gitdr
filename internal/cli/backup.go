@@ -89,7 +89,7 @@ func runBackup(ctx context.Context, args []string) int {
 		log.Error("backup failed", "err", err)
 		return 1
 	}
-	if werr := metrics.New(cfg.Metrics.TextfilePath).WriteSuccess(okRepoCount(res.Manifest)); werr != nil {
+	if werr := metrics.New(cfg.Metrics.TextfilePath).WriteSuccess(okRepoCount(res.Manifest), lfsMissingCount(res.Manifest)); werr != nil {
 		log.Warn("metrics write failed", "err", werr)
 	}
 	return 0
@@ -151,6 +151,16 @@ func okRepoCount(m *pipeline.Manifest) int {
 		if r.Status != pipeline.StatusFailed {
 			n++
 		}
+	}
+	return n
+}
+
+// lfsMissingCount counts the LFS objects the source did not have for the copies this run made or
+// relies on.
+func lfsMissingCount(m *pipeline.Manifest) int {
+	n := 0
+	for _, r := range m.Repos {
+		n += len(r.LFSMissing)
 	}
 	return n
 }

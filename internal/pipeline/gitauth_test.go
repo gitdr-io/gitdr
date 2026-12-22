@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -53,7 +55,24 @@ type gitHTTPServer struct {
 	// failBatch, when set, is the status the next LFS batch request is answered with, whatever
 	// it carries, and is then cleared: a batch the server could not serve.
 	failBatch int
+	// lfsDown is failBatch for every LFS batch request, until it is cleared. noAnswer closes the
+	// connection instead of answering.
+	lfsDown int
+	// lfsSays is what the batch answers for an object, by id, whatever the server holds: an error
+	// with this code, noWord, or a download that then answers downloadFails - code.
+	lfsSays map[string]int
+	// lfsAsked is the ids of every LFS batch the server answered, sorted, in the order they came.
+	lfsAsked [][]string
+	// onLFSBatch runs before the nth LFS batch is answered, with the server's lock held.
+	onLFSBatch func(n int)
+	lfsBatches int
 }
+
+const (
+	noAnswer      = -1    // for lfsDown
+	noWord        = -1    // for lfsSays: the object, with neither a download nor an error
+	downloadFails = -1000 // for lfsSays
+)
 
 type seenGitRequest struct {
 	method, path, auth string
@@ -82,9 +101,18 @@ func newGitHTTPServer(t *testing.T, root, lfsObjects string) *gitHTTPServer {
 		if status == http.StatusOK && strings.HasPrefix(r.URL.Path, "/lfs-objects/") {
 			s.lfsSent++
 		}
+		down := 0
+		if status == http.StatusOK && strings.HasSuffix(r.URL.Path, "/info/lfs/objects/batch") {
+			if down = s.lfsDown; down > 0 {
+				status = down
+			}
+		}
 		s.seen = append(s.seen, seenGitRequest{r.Method, r.URL.Path, auth, status})
 		s.mu.Unlock()
 		then()
+		if down == noAnswer {
+			panic(http.ErrAbortHandler)
+		}
 		if status != http.StatusOK {
 			w.WriteHeader(status)
 			return
@@ -93,6 +121,10 @@ func newGitHTTPServer(t *testing.T, root, lfsObjects string) *gitHTTPServer {
 		case strings.HasSuffix(r.URL.Path, "/info/lfs/objects/batch"):
 			s.lfsBatch(w, r)
 		case strings.HasPrefix(r.URL.Path, "/lfs-objects/"):
+			if says, ok := s.saysOf(path.Base(r.URL.Path)); ok && says <= downloadFails {
+				w.WriteHeader(downloadFails - says)
+				return
+			}
 			http.ServeFile(w, r, s.objectPath(path.Base(r.URL.Path)))
 		default:
 			files.ServeHTTP(w, r)
@@ -108,6 +140,14 @@ func (s *gitHTTPServer) objectPath(oid string) string {
 		return filepath.Join(s.lfsObjects, oid)
 	}
 	return filepath.Join(s.lfsObjects, oid[0:2], oid[2:4], oid)
+}
+
+// saysOf is lfsSays for one object.
+func (s *gitHTTPServer) saysOf(oid string) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	says, ok := s.lfsSays[oid]
+	return says, ok
 }
 
 // lfsBatch answers a download batch with a URL on this server for each object it has. One it does
@@ -139,8 +179,26 @@ func (s *gitHTTPServer) lfsBatch(w http.ResponseWriter, r *http.Request) {
 		Transfer string   `json:"transfer"`
 		Objects  []object `json:"objects"`
 	}{Transfer: "basic"}
+	s.mu.Lock()
+	if s.lfsBatches++; s.onLFSBatch != nil {
+		s.onLFSBatch(s.lfsBatches)
+	}
+	s.mu.Unlock()
+	var asked []string
 	for _, o := range req.Objects {
-		if _, err := os.Stat(s.objectPath(o.OID)); err != nil {
+		asked = append(asked, o.OID)
+		says, told := s.saysOf(o.OID)
+		switch {
+		case told && says == noWord:
+			resp.Objects = append(resp.Objects, object{OID: o.OID, Size: o.Size})
+			continue
+		case told && says > 0:
+			resp.Objects = append(resp.Objects, object{
+				OID: o.OID, Size: o.Size, Error: &objectError{Code: says, Message: fmt.Sprintf("the server says %d", says)},
+			})
+			continue
+		}
+		if _, err := os.Stat(s.objectPath(o.OID)); err != nil && !told {
 			resp.Objects = append(resp.Objects, object{
 				OID: o.OID, Size: o.Size, Error: &objectError{Code: http.StatusNotFound, Message: "Object does not exist"},
 			})
@@ -151,6 +209,10 @@ func (s *gitHTTPServer) lfsBatch(w http.ResponseWriter, r *http.Request) {
 			Actions: map[string]map[string]string{"download": {"href": s.URL + "/lfs-objects/" + o.OID}},
 		})
 	}
+	slices.Sort(asked)
+	s.mu.Lock()
+	s.lfsAsked = append(s.lfsAsked, asked)
+	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/vnd.git-lfs+json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -289,6 +351,7 @@ type authRun struct {
 	server    *gitHTTPServer
 	src       *tokenFileSource
 	tokenPath string
+	bare      string // the repository the server serves
 	logs      *bytes.Buffer
 	dest      *memDest
 }
@@ -313,6 +376,7 @@ func newAuthRun(t *testing.T, workdir, lfsObjects, name, firstToken string) *aut
 			Host: "github.com", Owner: "octo", Name: name, CloneURL: server.URL + "/" + repoPath, DefaultBranch: "main",
 		}},
 		tokenPath: tokenPath,
+		bare:      filepath.Join(root, filepath.FromSlash(repoPath)),
 		logs:      &bytes.Buffer{},
 		dest:      newMemDest(true),
 	}

@@ -118,14 +118,9 @@ func (g *Git) BundleAll(ctx context.Context, repoDir, bundlePath string) error {
 // The bundle path is made absolute because these commands run with the scratch repository as
 // their working directory, where a relative path would resolve somewhere else entirely.
 func (g *Git) scratchBundleRepo(ctx context.Context, bundlePath string) (dir, abs string, cleanup func(), err error) {
-	scratch, err := os.MkdirTemp("", "gitdr-bundle-")
+	scratch, cleanup, err := g.scratchRepo(ctx)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("scratch repo: %w", err)
-	}
-	cleanup = func() { _ = os.RemoveAll(scratch) }
-	if err := g.run(ctx, "", nil, "init", "--quiet", "--bare", scratch); err != nil {
-		cleanup()
-		return "", "", nil, fmt.Errorf("scratch repo: %w", err)
+		return "", "", nil, err
 	}
 	abs, err = filepath.Abs(bundlePath)
 	if err != nil {
@@ -133,6 +128,20 @@ func (g *Git) scratchBundleRepo(ctx context.Context, bundlePath string) (dir, ab
 		return "", "", nil, fmt.Errorf("bundle path: %w", err)
 	}
 	return scratch, abs, cleanup, nil
+}
+
+// scratchRepo creates an empty repository, and returns it with a cleanup to defer.
+func (g *Git) scratchRepo(ctx context.Context) (dir string, cleanup func(), err error) {
+	scratch, err := os.MkdirTemp("", "gitdr-scratch-")
+	if err != nil {
+		return "", nil, fmt.Errorf("scratch repo: %w", err)
+	}
+	cleanup = func() { _ = os.RemoveAll(scratch) }
+	if err := g.run(ctx, "", nil, "init", "--quiet", "--bare", scratch); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("scratch repo: %w", err)
+	}
+	return scratch, cleanup, nil
 }
 
 // BundleVerify runs `git bundle verify bundlePath` from a scratch repository.
@@ -395,22 +404,6 @@ func (g *Git) HeadOID(ctx context.Context, repoDir string) (string, error) {
 // and a restore must not depend on how it happens to be configured.
 func (g *Git) CloneFromBundle(ctx context.Context, bundlePath, dir string) error {
 	return g.run(ctx, "", nil, "clone", "--quiet", "--origin", "origin", "--", bundlePath, dir)
-}
-
-// LFSAvailable reports whether the git-lfs binary is installed.
-func LFSAvailable() bool {
-	_, err := exec.LookPath("git-lfs")
-	return err == nil
-}
-
-// LFSFetchAll downloads all LFS objects referenced by any ref into repoDir, reusing
-// the clone's host-scoped auth.
-func (g *Git) LFSFetchAll(ctx context.Context, repoDir, repoURL string, opts Options) error {
-	var cfg []gitConfig
-	if opts.AuthHeader != "" {
-		cfg = append(cfg, gitConfig{key: extraHeaderKey(repoURL), value: opts.AuthHeader})
-	}
-	return g.run(ctx, repoDir, cfg, "lfs", "fetch", "--all")
 }
 
 // LFSInstallLocal writes the lfs clean/smudge filters into repoDir's own config.

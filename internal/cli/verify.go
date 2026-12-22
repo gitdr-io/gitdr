@@ -69,6 +69,9 @@ func runVerify(ctx context.Context, args []string) int {
 			for _, f := range res.Failures {
 				fmt.Printf("  FAIL %s\n", f)
 			}
+			if res.SourceLacked != "" {
+				fmt.Println("note:", res.SourceLacked)
+			}
 		}
 	}
 	if err != nil {

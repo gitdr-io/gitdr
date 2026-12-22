@@ -557,6 +557,7 @@ func (r *backupRun) backupOne(ctx context.Context, repo source.Repo, ret dest.Re
 				r.log.Error("repo backup failed", "repo", repo.Slug(), "err", entry.Error)
 			} else {
 				r.log.Info("repo skipped (already backed up)", "repo", repo.Slug())
+				r.warnMissing(reliedOnWithout, repo, entry.LFSMissing)
 			}
 			return entry
 		}
@@ -581,7 +582,7 @@ func (r *backupRun) backupOne(ctx context.Context, repo source.Repo, ret dest.Re
 		}
 		// The copy has to be there. One that is not is made again, as if the refs had moved.
 		if d.skip {
-			switch missing, err := r.missingFromCopy(ctx, repo, prev); {
+			switch missing, err := r.missingFromCopy(ctx, repo, &prev); {
 			case err != nil && ctx.Err() != nil:
 				// Stopped before the store answered, which is not a store that would not.
 				entry := failedEntry(repo.Slug(), fmt.Errorf("look for its copy: %w", err))
@@ -595,9 +596,15 @@ func (r *backupRun) backupOne(ctx context.Context, repo source.Repo, ret dest.Re
 				d = unchangedDecision{}
 			}
 		}
+		// And it has to be all the source has. An LFS object can reach the source after the copy was
+		// made without it, and no ref moves then.
+		if d.skip && !r.stillMissing(ctx, repo, prev.lfsMissing) {
+			d = unchangedDecision{}
+		}
 		if d.skip {
 			copiedAt := prev.copiedAt
 			r.log.Info("repo skipped (unchanged)", "repo", repo.Slug(), "reason", d.reason)
+			r.warnMissing(reliedOnWithout, repo, prev.lfsMissing)
 			return RepoEntry{
 				Slug:   repo.Slug(),
 				Status: StatusSkipped,
@@ -610,6 +617,8 @@ func (r *backupRun) backupOne(ctx context.Context, repo source.Repo, ret dest.Re
 				// would restart the clock on every skip, so the refresh bound would never
 				// fire and an unchanging repository would be skipped past its lock's expiry.
 				CopiedAt: &copiedAt,
+				// What that copy lacks, the repository has no copy of tonight either.
+				LFSMissing: prev.lfsMissing,
 			}
 		}
 		if d.reason != "" {
@@ -741,11 +750,12 @@ func (r *backupRun) resumed(ctx context.Context, repo source.Repo) (RepoEntry, b
 	}
 
 	return RepoEntry{
-		Slug:     slug,
-		Status:   StatusSkipped,
-		Reason:   ReasonResume,
-		Refs:     found.entry.Refs,
-		CopiedAt: copiedAt,
+		Slug:       slug,
+		Status:     StatusSkipped,
+		Reason:     ReasonResume,
+		Refs:       found.entry.Refs,
+		CopiedAt:   copiedAt,
+		LFSMissing: found.entry.LFSMissing,
 	}, true
 }
 
@@ -839,6 +849,7 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 		entry.Status = StatusFailed
 		entry.Error = err.Error()
 		entry.Reason = "" // a reason belongs to a skip, and an empty repository can still fail
+		entry.LFSMissing = nil
 		return entry, nil
 	}
 
@@ -912,9 +923,13 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 	// LFS objects, fetched while the source is being read and archived before anything is
 	// written. Nothing to fetch without refs: LFS objects are pointed at by commits.
 	if hasRefs && r.cfg.Backup.LFS && gitexec.LFSAvailable() {
-		if err := r.fetchLFS(ctx, repo, mirror, cloneURL); err != nil {
+		missing, err := r.fetchLFS(ctx, repo, mirror, cloneURL)
+		if err != nil {
 			return fail(err)
 		}
+		r.findLastCopies(ctx, repo, mirror, missing)
+		r.warnMissing(copiedWithout, repo, missing)
+		entry.LFSMissing = missing
 		lfsDir := filepath.Join(mirror, "lfs")
 		if err := keepOnlyObjects(lfsDir); err != nil {
 			return fail(fmt.Errorf("lfs: keep only the objects: %w", err))
@@ -995,7 +1010,12 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 }
 
 // fetchLFS fetches every LFS object the mirror's refs point at into the mirror, with `git lfs fetch
-// --all`, and runs the fetch again after a failure for as long as each attempt adds objects.
+// --all`, and runs the fetch again after a failure for as long as each attempt adds objects. It
+// returns the objects the source does not have, sorted by id (missingAtSource).
+//
+// What a fetch says is held against git-lfs's own list of what the refs point at. An object a server
+// answers with neither a download nor an error is one git-lfs passes over, and it exits 0: up to
+// v0.1.27 that was recorded as a copy with everything in it.
 //
 // git-lfs sends the header it was started with until it ends, and GitHub refuses an installation
 // token once its hour is up, so a fetch that took longer than its token failed part way with a
@@ -1006,35 +1026,58 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 //
 // An attempt that fails having added nothing to lfs/objects fails the repository with its error.
 // So the attempts end: every one before it added at least one of the objects the mirror points at,
-// and those are finite. An error a new credential does not mend, an object missing from the source
-// say, costs at most one attempt more than it used to, the one that finds nothing more to fetch.
+// and those are finite. An error a new credential does not mend, an object the source refuses say,
+// costs at most one attempt more than it used to, the one that finds nothing more to fetch.
 //
 // An attempt that failed can leave git-lfs's log of it in lfs/, with the header in it, so only
 // lfs/objects is archived (keepOnlyObjects).
-func (r *backupRun) fetchLFS(ctx context.Context, repo source.Repo, mirror, cloneURL string) error {
+func (r *backupRun) fetchLFS(ctx context.Context, repo source.Repo, mirror, cloneURL string) ([]MissingLFS, error) {
 	objects := filepath.Join(mirror, "lfs", "objects")
+	needed, err := r.git.LFSObjects(ctx, mirror)
+	if err != nil {
+		return nil, fmt.Errorf("lfs: list the objects the refs point at, which takes git-lfs 3.2.0 or later: %w", err)
+	}
+	if len(needed) == 0 {
+		return nil, nil
+	}
+	if err := countable(needed); err != nil {
+		return nil, fmt.Errorf("lfs: %w", err)
+	}
 	had := countFiles(objects)
 	for attempt := 1; ; attempt++ {
 		auth, err := gitAuthHeader(ctx, r.src)
 		if err != nil {
-			return fmt.Errorf("lfs fetch: source auth: %w", err)
+			return nil, fmt.Errorf("lfs fetch: source auth: %w", err)
 		}
 		err = r.git.LFSFetchAll(ctx, mirror, cloneURL, gitexec.Options{AuthHeader: auth})
+		absent := notFetched(objects, needed)
 		if err == nil {
-			return nil
+			if len(absent) > 0 {
+				return nil, fmt.Errorf("lfs fetch: git-lfs reported no error and %d of %d objects are not there, first %s: the source gave neither the object nor a reason",
+					len(absent), len(needed), absent[0].OID)
+			}
+			return nil, nil
+		}
+		var ended *gitexec.LFSFetchError
+		if errors.As(err, &ended) && ended.SaidMissing(absent) {
+			missing, err := r.missingAtSource(ctx, cloneURL, absent, ended)
+			if err != nil {
+				return nil, fmt.Errorf("lfs fetch: %w", err)
+			}
+			return missing, nil
 		}
 		has := countFiles(objects)
 		switch {
 		case ctx.Err() != nil:
-			return fmt.Errorf("lfs fetch: %w", err)
+			return nil, fmt.Errorf("lfs fetch: %w", err)
 		case has > had:
 			r.log.Warn("the LFS fetch failed part way; fetching the rest with the credential asked for again",
 				"repo", repo.Slug(), "attempt", attempt, "fetched", has, "err", err)
 			had = has
 		case attempt == 1:
-			return fmt.Errorf("lfs fetch: %w", err)
+			return nil, fmt.Errorf("lfs fetch: %w", err)
 		default:
-			return fmt.Errorf("lfs fetch: attempt %d fetched no object, so it is not run again (%d fetched before it): %w", attempt, had, err)
+			return nil, fmt.Errorf("lfs fetch: attempt %d fetched no object, so it is not run again (%d fetched before it): %w", attempt, had, err)
 		}
 	}
 }

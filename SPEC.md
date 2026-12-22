@@ -33,9 +33,10 @@ A single static Go binary, run as a one-shot job. Two pluggable interfaces.
    written until the first one has finished.
    - Read and prepare, writing nothing: metadata to JSON (issues, PRs/MRs, comments, labels,
      milestones, wikis, releases), `git clone --mirror` and the refs it received, held to the
-     source's own listing (below), `git lfs fetch --all`, the LFS objects into a tar, each removed
-     once it is in it, `git bundle create`, held to the refs the clone received, then the mirror
-     removed, encryption when it is on, and the SHA-256 of every artifact.
+     source's own listing (below), `git lfs fetch --all`, held to git-lfs's own list of what the
+     refs point at (§3), the LFS objects into a tar, each removed once it is in it, `git bundle
+     create`, held to the refs the clone received, then the mirror removed, encryption when it is
+     on, and the SHA-256 of every artifact.
    - Upload with `PutImmutable` at deterministic, dated keys, largest first, and the `.sha256`
      sidecar last.
 4. Write a signed run-manifest (per-repo status, checksums, versions, timing).
@@ -131,6 +132,35 @@ v0.1.22 the first failure did, so an LFS fetch longer than its token never finis
 objects go into the LFS archive, because an attempt that failed can leave a git-lfs error log
 beside them that lists the credential's header. Up to v0.1.22 the archive also held git-lfs's
 temporary directories. *Changed in v0.1.23.*
+
+LFS objects the source does not have. A pointer can name an object its server never got. Anybody
+who can push can commit one, and a forge can lose an object. A copy without it is not a partial
+backup: the source itself says it does not have the object, so the copy holds everything the source
+holds, and no later run could hold more until the source does. The project's owner decided this on
+2026-12-22. The signed manifest names every such object (`repos[].lfsMissing`, §11), so nobody takes
+the copy for more than it is. Before a later run relies on that copy as unchanged, it asks the source
+for those objects again (§11), unless `backup.lfs` is off or git-lfs is not installed. A rerun on the
+same date does not ask, since its keys are taken.
+
+What counts is an error 404 or 410 for that object, from the source's own LFS server, given twice:
+in the fetch, and then to a question about the missing objects alone. The second is asked from a
+repository made for it, because git-lfs prints its errors among names that whoever pushed could
+choose. Everything else fails the repository with nothing stored, as it always has: a refusal, a
+spent quota, a server error, a timeout, a size the server disputes (422), and an object missing at
+another LFS server, one the repository's `.lfsconfig` names. So does an object that did not arrive
+with nobody saying why, which up to v0.1.27 was left out of a copy reported as complete. Two limits
+fail the repository too: more than 100,000 missing objects, which is as many as an entry names, and
+pointers that claim more bytes than git-lfs can count.
+
+The run warns with the repository and how many objects it lacks, and it still passes. An object the
+source had once and then lost is in an earlier copy. The entry says which copy, the newest that has
+it, in every run for as long as the source lacks it, and the warning says to keep that copy. This is
+worked out from manifests and never by opening an archive.
+
+gitdr reads what the refs point at with `git lfs ls-files --json`, which came with git-lfs 3.2.0. With
+an older one a repository that uses LFS fails, and `doctor` says so beforehand. One that has no LFS
+file does not need it. *Changed 2026-12-22. Up to v0.1.27 one missing object failed its repository
+every night, for good.*
 
 ### GitHub token file
 
@@ -546,7 +576,11 @@ Four checks run, and they are not the same check:
   not backed up. Up to v0.1.19 that case passed, so a backup taken with `backup.lfs: false`, or
   without git-lfs installed, restored and drilled clean with 130-byte pointers where the files
   should be. The check does not need git-lfs. It reads only the checked-out tree, and a text file
-  that is itself a pointer, such as a git-lfs test fixture, fails it. *Added in v0.1.20.*
+  that is itself a pointer, such as a git-lfs test fixture, fails it. *Added in v0.1.20.* A pointer
+  to an object the signed manifest says the source did not have (`lfsMissing`, §11) does not fail
+  it, and the restore says in one line how many files that leaves. Any other pointer still does.
+  Without a public key a restore reads no manifest, so both kinds fail, and the log says that a
+  restore with the key tells them apart. *Changed 2026-12-22.*
 
 The order matters: the checksum runs first, so a corrupt copy is refused before git is asked
 anything. Removing or weakening the checksum would leave only a check that does not look at
@@ -670,7 +704,8 @@ One kind of field joins a versioned document without a new version: an optional 
 can ignore and still read every other field as before, and whose absence states one fact, given in
 its dated note and true of every document of that version, never that the engine was too old to
 say. A change to an existing field is not covered. `unavailable` in `gitdr.meta/v1` joined this
-way, and so do `copyManifestKey` and `sampledBy` in `gitdr.drill/v1`. *Written down 2026-12-22.*
+way, and so do `lfsMissing` in `gitdr.manifest/v5` and `copyManifestKey`, `sampledBy` and
+`lfsObjectsMissing` in `gitdr.drill/v1`. *Written down 2026-12-22.*
 
 v2 records the immutability observed at write time, since gitdr now writes to non-WORM
 destinations too (§4). `destination.wormImmutable` and `wormDetails` capture it. The
@@ -815,6 +850,13 @@ the refs and the age alone, so a repository whose copy a lifecycle rule or a per
 reported as protected for up to thirty days with nothing stored for it. `gitdr.manifest/v5` is
 unchanged.*
 
+**And it asks the source for what that copy lacks.** A copy can lack LFS objects the source did not
+have (§3), and one can reach the source later without a ref moving. So before the run skips such a
+repository as unchanged it asks the source for those objects, and for nothing else. Which ones they
+are comes from the entry of the run that made the copy. The skip stands, with the warning again, only
+while the source has none of them. Any other answer, or none, copies the repository. With `backup.lfs`
+off, or no git-lfs, there is nothing to ask for and the skip stands. *Added 2026-12-22.*
+
 **Finding the run that made a copy.** A skipped entry does not name the manifest its copy is in. It
 carries `copiedAt`, and a manifest is named for the second its run finished. So the search starts at
 the first manifest named at or after `copiedAt`, and the one it wants has a `success` for the
@@ -905,7 +947,7 @@ and is not counted.
 *Changed 2026-12-22. Up to v0.1.27 a drill left out what the run had skipped, `eligible` with it,
 and nothing in the report said so. After a night with 37 changes in 214 repositories it restored 37
 and reported all of them, and after a night with none it restored nothing and exited 0.
-`gitdr.drill/v1` is unchanged but for the two optional fields below.*
+`gitdr.drill/v1` is unchanged but for the optional fields below.*
 
 The report and its signature are written under the run's configured retention, as `backup`
 writes every artifact: `destination.retention`'s mode, until its `days` after the report is
@@ -979,6 +1021,10 @@ What it does not prove, stated because the report is read by people who will act
 - **Not LFS content off the checked-out tree.** The pointer check reads the working tree at
   HEAD, so a pointer that exists only on another branch or in history is not checked, and with
   nothing checked out (§7) no LFS file is read at all.
+- **Not the LFS objects the source itself did not have.** The manifest of the copy names them
+  (`lfsMissing`, below), a pointer to one does not fail the repository, and its entry in the report
+  counts them in `lfsObjectsMissing`. Absent, on a repository that passed, says the drill excused no
+  file on the manifest's word that the source lacked its object. *Added 2026-12-22.*
 
 A manifest whose signature does not verify is **refused**, not drilled: evidence about an
 artifact set nobody can attribute to gitdr is worse than no evidence.
@@ -1106,7 +1152,9 @@ is tracked separately.
 Until then: **read `retainUntil` as the retention that applies if the destination honoured the
 request, and `destination.wormVerdict` as the only statement about whether it said it would.**
 
-- `status` (run-level and per-repo): `success`, `failed`, or `skipped`.
+- `status` (run-level and per-repo): `success`, `failed`, or `skipped`. `success` says the copy holds
+  everything the source had for the repository when it was asked. `lfsMissing` names what the source
+  itself lacked.
 - `repos[].error` is present only when that repo's `status` is `failed`. An error from git carries
   at most the last 64 KiB or so of git's stderr, the end, where git says what went wrong, and
   then says how much was cut: `[git stderr cut: the first N bytes dropped, the last M kept]`. Up
@@ -1159,6 +1207,19 @@ request, and `destination.wormVerdict` as the only statement about whether it sa
   stayed green. A same-day rerun fails such a repository by name, and the next run's comparison
   copies it. *Added in v0.1.21.*
 - `artifacts[].kind`: `bundle`, `meta`, `sha256`, or `lfs`.
+- `repos[].lfsMissing`: the LFS objects the copy lacks because the source did not have them (§3),
+  sorted by id, each `{ "oid", "size", "copiedAt" }` with the size its pointer gives. A skipped entry
+  carries the ones the copy it relies on lacks. `verify`, `restore` and `drill` say it in one line and
+  do not fail over it. *Added 2026-12-22 as an optional field of `gitdr.manifest/v5`, by the rule
+  above.*
+  - Absent from a `success`, it says the source reported none missing. That is true of every manifest
+    up to v0.1.27, because a repository with one missing failed. Absent from a `skipped` entry it
+    says nothing: an engine up to v0.1.27 can rely on a copy a later one made, and does not know the
+    field. The entry of the run that made the copy is the one to read, and the next run reads it.
+  - `copiedAt` is for an object the source had once. It is the `copiedAt` of the newest copy that has
+    the object, carried from run to run for as long as the source lacks it. A copy has an object when
+    its refs pointed at it, it has an LFS archive and its own entry does not name the object. Whether
+    that copy is still stored is not looked at. Absent, the run knew of no such copy.
 
 **What v3 added, and why the version moved.** Two optional fields on a repo entry:
 
@@ -1339,10 +1400,16 @@ Wikis are a separate git repository and are out of scope for the metadata dump.
 |---|---|
 | `backup`  | the run-manifest above, plus `manifestKey` |
 | `drill`   | the drill report (`gitdr.drill/v1`), plus `reportKey` and `reportNotWritten` |
-| `restore` | `{ "bundleKey", "sha256", "outDir", "verified" }` |
+| `restore` | `{ "bundleKey", "sha256", "outDir", "verified", "lfsObjectsMissing" }` (below) |
 | `verify`  | `{ "manifestKey", "signatureValid", "artifactsChecked", "artifactsOk", "failures": [...] }` |
 | `verify -drill` | `{ "drillKey", "signatureValid", "schema", "drillId", "manifestKey", "manifestSigned", "status", "eligible", "drilled", "failures": [...] }` |
 | `doctor`  | `gitdr.doctor/v1`: `{ "schema", "ok", "checks": [ { "name", "ok", "detail" } ] }`, the `worm` check with `verdict`, `mode` and `code`, the `retention` check with `observed` (below) |
+
+`verified` says that everything the copy holds came back as it was stored. `lfsObjectsMissing` is how
+many LFS objects the signed manifest says the source did not have when the copy was made, 0 when it
+names none. Above 0, the files of those objects came back as git-lfs pointers. It is absent from a
+restore without the public key, which reads no manifest. *Added 2026-12-22. Up to v0.1.27 there was
+no copy without them.*
 
 `verify -drill <key>` checks a drill report's signature and reports what the document claims.
 It reads nothing back out of the bucket, which is why it has no artifact count: reusing
@@ -1371,9 +1438,9 @@ JSON log format, one object per line. The other log lines are not part of the co
 | `repo finished` | once per repository, after its last write | `slug`, `status`, `reason`, `error`, `artifacts` `[{ "kind", "key", "size" }]`, `copiedAt` |
 | `manifest written` | once, after the manifest is stored | `key`, `status` |
 
-A `repo finished` line says what the manifest then records for the repository, field for field:
-`reason`, `error` and `copiedAt` appear only when the entry has them, `copiedAt` in the
-manifest's format, and `artifacts` is `[]` when nothing was written. Lines come in the order
+A `repo finished` line says what the manifest then records for the repository, field for field but for
+`refs` and `lfsMissing`, which it leaves out: `reason`, `error` and `copiedAt` appear only when the
+entry has them, `copiedAt` in the manifest's format, and `artifacts` is `[]` when nothing was written. Lines come in the order
 repositories finish, not the manifest's order. Every repository the run selected gets one, a run
 that was stopped included: those it stopped or never started are `failed` with an error that
 starts `stopped before it finished`. A caller can count the lines against `count`.

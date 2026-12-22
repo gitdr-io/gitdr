@@ -117,3 +117,17 @@ func TestBackupTextStillReportsTheKey(t *testing.T) {
 		t.Errorf("text output lost the repo list:\n%s", out)
 	}
 }
+
+// The metrics count what the source lacked for every repository the run reports on, copied or skipped.
+func TestLFSMissingCount(t *testing.T) {
+	two := []pipeline.MissingLFS{{OID: "a"}, {OID: "b"}}
+	m := &pipeline.Manifest{Repos: []pipeline.RepoEntry{
+		{Status: pipeline.StatusSuccess, LFSMissing: two}, {Status: pipeline.StatusSuccess}, {Status: pipeline.StatusSkipped, LFSMissing: two[:1]},
+	}}
+	if n := lfsMissingCount(m); n != 3 {
+		t.Errorf("lfsMissingCount = %d, want 3", n)
+	}
+	if n := lfsMissingCount(&pipeline.Manifest{}); n != 0 {
+		t.Errorf("lfsMissingCount of nothing = %d", n)
+	}
+}

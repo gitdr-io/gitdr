@@ -14,6 +14,9 @@ docker run --rm ghcr.io/gitdr-io/gitdr version
 make build && ./bin/gitdr version
 ```
 
+The container has the tools gitdr runs. The binary uses the machine's own `git`, and `git-lfs`
+3.2.0 or later when your repositories use LFS.
+
 ## 2. Make a WORM bucket
 
 gitdr strongly recommends an immutable destination. It warns if the bucket isn't WORM,

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1175,5 +1176,46 @@ func TestDoctorOnlyDestinationSaysNothingAboutGit(t *testing.T) {
 	}
 	if gitWord := regexp.MustCompile(`\bgit\b|GIT_`); gitWord.MatchString(stderr) {
 		t.Errorf("doctor -only destination said something about git on stderr:\n%s", stderr)
+	}
+}
+
+// doctor fails on what would fail a backup, and a git-lfs that cannot list a repository's objects as
+// JSON, as none could before 3.2.0, fails every repository of one. With LFS off nothing asks it.
+func TestDoctorFindsAGitLFSThatIsTooOld(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	const (
+		old     = "echo 'Error: unknown flag: --json' >&2; exit 127"
+		current = `echo '{"files": null}'`
+	)
+	for _, tc := range []struct {
+		name, answers, extra string
+		wantOK               bool
+	}{
+		{"3.0.2", old, "", false},
+		{"3.0.2 with backup.lfs off", old, "backup:\n  lfs: false\n", true},
+		{"one that can", current, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doctorEnv(t)
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "git-lfs"), []byte("#!/bin/sh\n"+tc.answers+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			store := newDoctorStore(t)
+			_, out, stderr := runDoctorCLI(context.Background(), t, "-config", bucketConfig(t, store.URL, tc.extra), "-output", "json")
+			for _, c := range decodeDoctor(t, out).Checks {
+				if c.Name != "git-lfs" {
+					continue
+				}
+				if c.OK != tc.wantOK || strings.Contains(c.Detail, "3.2.0 or later") == tc.wantOK {
+					t.Errorf("git-lfs: ok %v, %q; want ok %v", c.OK, c.Detail, tc.wantOK)
+				}
+				return
+			}
+			t.Fatalf("no git-lfs check\n%s\n%s", out, stderr)
+		})
 	}
 }

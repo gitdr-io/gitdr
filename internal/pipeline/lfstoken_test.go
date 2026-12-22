@@ -219,12 +219,19 @@ func TestAnLFSFetchThatAddsNothingFailsTheRepository(t *testing.T) {
 		want    string // how the recorded error starts
 	}{
 		{
-			name: "the first attempt, from a source that has none of the objects",
+			// Up to v0.1.27 this was a source that has none of them, which is no failure any more
+			// (TestASourceWithNoneOfTheObjects).
+			name: "the first attempt, from a source that refuses all of the objects",
 			run: func(t *testing.T, tok string) *authRun {
 				requireLFS(t)
 				isolateGit(t)
-				workdir, _ := initTwoObjectLFSFixture(t)
-				return newAuthRun(t, workdir, t.TempDir(), "lfsrepo", tok)
+				workdir, contents := initTwoObjectLFSFixture(t)
+				a := newAuthRun(t, workdir, t.TempDir(), "lfsrepo", tok)
+				a.server.lfsSays = map[string]int{}
+				for _, c := range contents {
+					a.server.lfsSays[objectOf(c).OID] = http.StatusForbidden
+				}
+				return a
 			},
 			fetches: 1,
 			want:    "lfs fetch: git lfs: ",

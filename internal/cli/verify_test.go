@@ -166,3 +166,56 @@ func TestVerifyReadsBackupConcurrencyArtifactsAtOnce(t *testing.T) {
 		})
 	}
 }
+
+// verify says that a copy lacks what its source lacked, in one line of the text, and passes. The
+// JSON keeps the shape it has: the manifest names each object.
+func TestVerifySaysWhatTheSourceLacked(t *testing.T) {
+	pubPEM, privPEM, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := crypto.ParsePrivateKey(privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPath := filepath.Join(t.TempDir(), "manifest-signing.pub")
+	if err := os.WriteFile(pubPath, pubPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const bundle, key = "github.com/octo/a/2026-06-13/a.bundle", "github.com/octo/manifests/20260613T120000Z.manifest.json"
+	objects := map[string][]byte{bundle: []byte("a bundle")}
+	m := pipeline.Manifest{
+		Schema: pipeline.ManifestSchema, RunID: "20260613T120000Z-000000000000", Status: pipeline.StatusSuccess,
+		Repos: []pipeline.RepoEntry{{
+			Slug: "octo/a", Status: pipeline.StatusSuccess,
+			Artifacts:  []pipeline.ArtifactInfo{{Kind: "bundle", Key: bundle, Size: 8, SHA256: crypto.SHA256Bytes(objects[bundle])}},
+			LFSMissing: []pipeline.MissingLFS{{OID: strings.Repeat("a1", 32), Size: 5}, {OID: strings.Repeat("b2", 32), Size: 5}},
+		}},
+	}
+	canon, err := m.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects[key] = canon
+	objects[key+".sig"] = []byte(base64.StdEncoding.EncodeToString(crypto.Sign(signer, canon)))
+	cfg := verifyConfig(t, newSlowBucket(t, 0, objects).URL, pubPath, "")
+
+	const text = "signature valid: true, artifacts 1/1 ok\n" +
+		"note: 2 LFS objects are missing from the copy of octo/a, because the source did not have them when it was copied\n"
+	const inJSON = `{
+  "manifestKey": "github.com/octo/manifests/20260613T120000Z.manifest.json",
+  "signatureValid": true,
+  "artifactsChecked": 1,
+  "artifactsOk": 1
+}
+`
+	for output, want := range map[string]string{"text": text, "json": inJSON} {
+		code := -1
+		out := captureStdout(t, func() {
+			code = runVerify(t.Context(), []string{"-config", cfg, "-manifest", key, "-output", output})
+		})
+		if code != 0 || out != want {
+			t.Errorf("verify -output %s = %d\n%s\nwant 0 and\n%s", output, code, out, want)
+		}
+	}
+}

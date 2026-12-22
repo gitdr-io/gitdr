@@ -219,6 +219,9 @@ func printDrill(out drillOutput) {
 	if n := earlierCopies(r.Repos); n > 0 {
 		fmt.Printf("note: for %d of them the copy is one an earlier run made, checked against that run's own manifest\n", n)
 	}
+	if s := r.SourceLacked(); s != "" {
+		fmt.Println("note:", s)
+	}
 	if r.Drilled < r.Eligible {
 		fmt.Printf("note: this was a sample, the first %d in slug order, with %d not tried. Run again, it picks the same ones\n", r.Drilled, r.Eligible-r.Drilled)
 	}

@@ -28,6 +28,15 @@ func HoldLFSArchiveForTest(started chan<- struct{}, release <-chan struct{}) (re
 	return func() { archiveLFS = moveIntoTar }
 }
 
+// LimitMissingLFSForTest makes n the most missing LFS objects an entry names, until the returned
+// function puts the real limit back. A test that uses it must not run in parallel with another
+// backup.
+func LimitMissingLFSForTest(n int) (restore func()) {
+	old := maxMissingLFS
+	maxMissingLFS = n
+	return func() { maxMissingLFS = old }
+}
+
 // ShortenInFlightGraceForTest makes a stopped run wait d for the repositories in flight, until the
 // returned function puts the real grace back. A test that uses it must not run in parallel with
 // another backup.

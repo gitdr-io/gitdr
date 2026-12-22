@@ -41,6 +41,8 @@ type drillDocRepo struct {
 	BundleRefs      int
 	SourceMatch     *bool
 	CopyManifestKey *string
+
+	LFSObjectsMissing *int
 }
 
 func (d drillDoc) repo(t *testing.T, slug string) drillDocRepo {

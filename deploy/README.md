@@ -68,4 +68,5 @@ prefer the systemd path when you can.
 
 A run exits non-zero on any failure. For alerting, set `metrics.textfilePath` and watch
 `gitdr_last_successful_run` via node_exporter's textfile collector, the one metric DR
-alerting needs. Spot-check with `gitdr verify --manifest <key>`.
+alerting needs. `gitdr_lfs_objects_missing` is above 0 when the source itself has lost LFS
+objects: the run passes, and its log says which. Spot-check with `gitdr verify --manifest <key>`.

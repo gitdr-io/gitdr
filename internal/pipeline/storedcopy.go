@@ -54,17 +54,16 @@ func (u *uncheckedCopies) add(err error) {
 //
 // It costs one listing. What the copy consists of comes from the manifest of the run that made it,
 // which is the one that decided the skip or an earlier one, read once for all the repositories that
-// rely on it.
-func (r *backupRun) missingFromCopy(ctx context.Context, repo source.Repo, prev previousCopy) (string, error) {
-	artifacts := prev.artifacts
-	if len(artifacts) == 0 {
+// rely on it. When it is an earlier one, prev is completed from it.
+func (r *backupRun) missingFromCopy(ctx context.Context, repo source.Repo, prev *previousCopy) (string, error) {
+	if len(prev.artifacts) == 0 {
 		dirs := copyDirs(r.manifestDir, repo.Host, repo.Owner)
 		made, rep, err := r.copies.madeAt(ctx, dirs, repo.Slug(), prev.copiedAt, r.now())
 		switch {
 		case err != nil:
 			return "", err
 		case made != nil:
-			artifacts = made.entry.Artifacts
+			prev.from(made.entry)
 		case rep.unread != nil:
 			return "", rep.unread
 		default:
@@ -72,6 +71,7 @@ func (r *backupRun) missingFromCopy(ctx context.Context, repo source.Repo, prev 
 			return "a manifest that records it, under " + strings.Join(dirs, "/, ") + "/", nil
 		}
 	}
+	artifacts := prev.artifacts
 	bundle := slices.IndexFunc(artifacts, func(a ArtifactInfo) bool { return a.Kind == "bundle" })
 	if bundle < 0 {
 		return "a bundle, since its manifest records none", nil

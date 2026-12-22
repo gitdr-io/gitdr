@@ -208,9 +208,13 @@ const (
 type gitCommand struct {
 	name string
 	run  func()
-	// Talks to the source, and so is handed the credential, scoped to its host.
+	// Talks to the source, and so is handed the credential, scoped to its host. The commands that
+	// make the repository it asks from are not (makesScratch).
 	network bool
 }
+
+// makesScratch is the commands that make a repository to ask from, which touch no network.
+var makesScratch = []string{"init", "fast-import"}
 
 // everyGitCommand calls each method that starts git once, against g, with dir as the repository
 // and the source credential on the commands that talk to the source.
@@ -225,6 +229,13 @@ func everyGitCommand(g *Git, dir string) []gitCommand {
 		{name: "clone --mirror", network: true, run: func() { _ = g.CloneMirror(ctx, fakeRemote, filepath.Join(dir, "m.git"), auth) }},
 		{name: "ls-remote", network: true, run: func() { _, _ = g.LsRemote(ctx, fakeRemote, auth) }},
 		{name: "lfs fetch", network: true, run: func() { _ = g.LFSFetchAll(ctx, dir, fakeRemote, auth) }},
+		{name: "init, fast-import and lfs fetch", network: true, run: func() {
+			_ = g.LFSAsk(ctx, fakeRemote, []LFSObject{{OID: strings.Repeat("ab", 32), Size: 1}}, auth)
+		}},
+		{name: "init and lfs ls-files", run: func() { _ = g.CheckLFS(ctx) }},
+		{name: "rev-list and cat-file", run: func() {
+			_, _ = g.LFSNamedIn(ctx, dir, []string{strings.Repeat("ab", 20)}, []LFSObject{{OID: strings.Repeat("ab", 32), Size: 1}})
+		}},
 		{name: "for-each-ref, HasRefs", run: func() { _, _ = g.HasRefs(ctx, dir) }},
 		{name: "for-each-ref, ListRefs", run: func() { _, _ = g.ListRefs(ctx, dir) }},
 		{name: "rev-parse", run: func() { _, _ = g.HeadOID(ctx, dir) }},
@@ -270,10 +281,11 @@ func TestEveryGitCommandCarriesTheLowSpeedLimits(t *testing.T) {
 					}
 				}
 
+				network := tc.network && !slices.Contains(makesScratch, inv.Args[0])
 				switch got, ok := cfg[fakeScoped]; {
-				case tc.network && got != fakeHeader:
+				case network && got != fakeHeader:
 					t.Errorf("git %v: %s = %q, want the credential header", inv.Args, fakeScoped, got)
-				case !tc.network && ok:
+				case !network && ok:
 					t.Errorf("git %v talks to no remote and was handed a credential anyway", inv.Args)
 				}
 
@@ -289,7 +301,7 @@ func TestEveryGitCommandCarriesTheLowSpeedLimits(t *testing.T) {
 						holders++
 					}
 				}
-				if want := map[bool]int{true: 1, false: 0}[tc.network]; holders != want {
+				if want := map[bool]int{true: 1, false: 0}[network]; holders != want {
 					t.Errorf("git %v: %d environment variables hold the credential, want %d", inv.Args, holders, want)
 				}
 			}

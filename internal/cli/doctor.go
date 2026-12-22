@@ -16,6 +16,7 @@ import (
 	azurebackend "gitdr.io/gitdr/internal/dest/azure"
 	gcsbackend "gitdr.io/gitdr/internal/dest/gcs"
 	s3backend "gitdr.io/gitdr/internal/dest/s3"
+	"gitdr.io/gitdr/internal/gitexec"
 	"gitdr.io/gitdr/internal/source"
 )
 
@@ -114,13 +115,17 @@ func runDoctor(ctx context.Context, args []string) int {
 	}
 
 	if !destOnly {
-		if _, err := exec.LookPath("git"); err != nil {
+		_, noGit := exec.LookPath("git")
+		if noGit != nil {
 			add("git", false, "not found on PATH")
 		} else {
 			add("git", true, "found")
 		}
 		if _, err := exec.LookPath("git-lfs"); err != nil {
 			add("git-lfs", true, "not found (LFS objects will be skipped)") // optional, not a failure
+		} else if noGit == nil && cfg.Backup.LFS && gitexec.New(log).CheckLFS(ctx) != nil {
+			// One that is there and too old fails every repository that uses LFS.
+			add("git-lfs", false, "found, and too old to list a repository's LFS objects, so a repository that uses LFS fails: install 3.2.0 or later")
 		} else {
 			add("git-lfs", true, "found")
 		}

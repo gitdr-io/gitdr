@@ -24,6 +24,14 @@ type previousCopy struct {
 	// artifacts is what the copy consists of, when that run made it. Empty when it relied on an
 	// earlier copy itself, whose artifacts only the run that made it lists (storedcopy.go).
 	artifacts []ArtifactInfo
+	// lfsMissing is the LFS objects the copy lacks because the source did not have them. With no
+	// artifacts it is what a skip said of them, and only the run that made the copy is sure to.
+	lfsMissing []MissingLFS
+}
+
+// from completes what a skip recorded of a copy with the entry of the run that made it.
+func (c *previousCopy) from(made RepoEntry) {
+	c.artifacts, c.lfsMissing = made.Artifacts, made.LFSMissing
 }
 
 // maxManifestBytes caps what will be read of one manifest, by every reader: the next run, a
@@ -120,7 +128,7 @@ func (r *backupRun) loadPrevious(ctx context.Context, dir string, selected map[s
 			if e.Status == StatusFailed && len(e.Artifacts) == 0 {
 				return // wrote nothing, so an older manifest decides
 			}
-			entries = append(entries, RepoEntry{Slug: e.Slug, Status: e.Status, Refs: e.Refs, CopiedAt: e.CopiedAt, Artifacts: e.Artifacts})
+			entries = append(entries, RepoEntry{Slug: e.Slug, Status: e.Status, Refs: e.Refs, CopiedAt: e.CopiedAt, Artifacts: e.Artifacts, LFSMissing: e.LFSMissing})
 		})
 		if err != nil {
 			r.log.Warn("passing over a previous manifest this run cannot read or trust", "key", key, "err", err)
@@ -169,7 +177,7 @@ func (r *backupRun) previousCopy(key string, head manifestHead, entry RepoEntry)
 		r.log.Warn("not relying on the previous manifest's copy of this repository; it will be copied", "key", key, "repo", entry.Slug, "err", err)
 		return previousCopy{}, false
 	}
-	return previousCopy{refs: entriesToRefs(entry.Refs), copiedAt: copiedAt, artifacts: entry.Artifacts}, true
+	return previousCopy{refs: entriesToRefs(entry.Refs), copiedAt: copiedAt, artifacts: entry.Artifacts, lfsMissing: entry.LFSMissing}, true
 }
 
 // currentRefs asks the source what it has now.
