@@ -221,15 +221,21 @@ and the copy becomes the current one.
 
 ## 5. Re-home to a new VCS
 
-Point the restored repo at a fresh remote and push everything:
+Create the org or project on the new host, and an empty repository in it. gitdr restores git data,
+not org settings. Then push every branch and tag from the restored folder:
 
 ```sh
-git remote add new https://new-host/acme/api.git
-git push --mirror new
+git remote set-head origin --delete
+git push https://new-host/acme/api.git 'refs/remotes/origin/*:refs/heads/*' --tags
 ```
 
-`--mirror` pushes all branches and tags. Re-create the org or project on the new host
-first. gitdr restores git data, not org settings.
+Don't use `git push --mirror` here, as this page said until v0.1.27. The restored folder is a clone:
+it has the default branch as its own and the others as `origin/<branch>`. `--mirror` sends them under
+that name, so the new host shows one branch and doesn't mention the rest. If you moved a repository
+that way, run the two lines above and the other branches appear.
+
+LFS files go up with the push. If the host says some are missing, run `git lfs install --local` in
+the folder and push again.
 
 ## Restoring a whole org
 
