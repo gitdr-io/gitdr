@@ -88,6 +88,10 @@ func registerCommon(fs *flag.FlagSet) *commonOpts {
 // that would change what git does and that git no longer gets (SPEC §6).
 const withheldWarning = "git does not get these variables from gitdr's environment; configure git in /etc/gitconfig"
 
+// unknownWarning is logged once per run, with the names, when the environment holds GITDR_
+// variables gitdr does not read. A misspelt GITDR_WORM_REQUIRE asks for a guarantee nobody gives.
+const unknownWarning = "gitdr does not know these variables and ignores them"
+
 func (o *commonOpts) load() (*config.Config, *slog.Logger, error) {
 	cfg, err := config.Load(o.configPath)
 	if err != nil {
@@ -99,7 +103,13 @@ func (o *commonOpts) load() (*config.Config, *slog.Logger, error) {
 	if o.logFormat != "" {
 		cfg.Log.Format = o.logFormat
 	}
+	if err := cfg.ValidateLog(); err != nil {
+		return nil, nil, err
+	}
 	log := logging.Default(cfg.Log.Level, cfg.Log.Format)
+	if names := config.UnknownVariables(); len(names) > 0 {
+		log.Warn(unknownWarning, "vars", names)
+	}
 	if names := gitexec.Withheld(); len(names) > 0 && !o.gitless {
 		log.Warn(withheldWarning, "vars", names)
 	}

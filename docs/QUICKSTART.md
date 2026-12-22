@@ -203,6 +203,9 @@ manifest:
 worm: { require: false } # warn on non-WORM and proceed. true means fail closed
 ```
 
+Any field can also be set by a variable named after its path, such as `GITDR_WORM_REQUIRE=true`.
+gitdr stops on a key it does not know and on a value it cannot read, and says where it is.
+
 ## 6. Secrets (env only, never in the YAML)
 
 ```sh

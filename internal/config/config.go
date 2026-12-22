@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
-
-	"gopkg.in/yaml.v3"
 
 	"gitdr.io/gitdr/internal/redact"
 )
@@ -178,72 +178,78 @@ func Default() *Config {
 	}
 }
 
-// Load reads config from path (may be empty for "defaults + env only"), then applies
-// environment overrides. The secrets it reads from the environment leave it (envSecret), so a
-// second Load in the same process finds none there.
-func Load(path string) (*Config, error) {
+// Load reads config from file (may be empty for "defaults + env only"), then applies
+// environment overrides. A key or a value it cannot read is an error (strict.go). The secrets it
+// reads from the environment leave it (envReader.secret), so a second Load in the same process
+// finds none there.
+func Load(file string) (*Config, error) {
 	c := Default()
-	if path != "" {
-		b, err := os.ReadFile(path)
+	if file != "" {
+		b, err := os.ReadFile(file)
 		if err != nil {
-			return nil, fmt.Errorf("read config %q: %w", path, err)
+			return nil, fmt.Errorf("read config %q: %w", file, err)
 		}
-		if err := yaml.Unmarshal(b, c); err != nil {
-			return nil, fmt.Errorf("parse config %q: %w", path, err)
+		if err := decodeFile(b, c); err != nil {
+			return nil, fmt.Errorf("parse config %q: %w", file, err)
 		}
 	}
-	applyEnvOverrides(c)
+	env := envReader{lookup: os.LookupEnv}
+	env.readInto(c)
+	if err := errors.Join(env.errs...); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 
-const envPrefix = "GITDR_"
+// readInto applies the environment to c. Every GITDR_ variable of a setting is named here once.
+func (r *envReader) readInto(c *Config) {
+	r.text(&c.Source.Type, "SOURCE_TYPE")
+	r.text(&c.Source.BaseURL, "SOURCE_BASEURL")
+	r.text(&c.Source.Repo, "SOURCE_REPO")
+	r.list(&c.Source.Include, "SOURCE_INCLUDE")
+	r.list(&c.Source.Exclude, "SOURCE_EXCLUDE")
+	envValue(r, &c.Source.GitHub.AppID, "SOURCE_GITHUB_APPID", parseInt64)
+	envValue(r, &c.Source.GitHub.InstallationID, "SOURCE_GITHUB_INSTALLATIONID", parseInt64)
+	r.text(&c.Source.GitHub.PrivateKeyPath, "SOURCE_GITHUB_PRIVATEKEYPATH")
+	r.secret(&c.Source.GitHub.PrivateKey, "GITHUB_APP_PRIVATE_KEY")
+	r.text(&c.Source.GitHub.TokenPath, "SOURCE_GITHUB_TOKENPATH")
+	envValue(r, &c.Source.GitHub.MaxRateLimitWait, "SOURCE_GITHUB_MAXRATELIMITWAIT", time.ParseDuration)
+	r.secret(&c.Source.GitLab.Token, "GITLAB_TOKEN")
 
-func applyEnvOverrides(c *Config) {
-	envStr(&c.Source.Type, "SOURCE_TYPE")
-	envStr(&c.Source.BaseURL, "SOURCE_BASEURL")
-	envStr(&c.Source.Repo, "SOURCE_REPO")
-	envInt64(&c.Source.GitHub.AppID, "SOURCE_GITHUB_APPID")
-	envInt64(&c.Source.GitHub.InstallationID, "SOURCE_GITHUB_INSTALLATIONID")
-	envStr(&c.Source.GitHub.PrivateKeyPath, "SOURCE_GITHUB_PRIVATEKEYPATH")
-	envSecret(&c.Source.GitHub.PrivateKey, "GITHUB_APP_PRIVATE_KEY")
-	envStr(&c.Source.GitHub.TokenPath, "SOURCE_GITHUB_TOKENPATH")
-	envDuration(&c.Source.GitHub.MaxRateLimitWait, "SOURCE_GITHUB_MAXRATELIMITWAIT")
-	envSecret(&c.Source.GitLab.Token, "GITLAB_TOKEN")
+	r.text(&c.Destination.Type, "DESTINATION_TYPE")
+	r.text(&c.Destination.S3.Bucket, "DESTINATION_S3_BUCKET")
+	r.text(&c.Destination.S3.Region, "DESTINATION_S3_REGION")
+	r.text(&c.Destination.S3.Endpoint, "DESTINATION_S3_ENDPOINT")
+	envValue(r, &c.Destination.S3.UsePathStyle, "DESTINATION_S3_USEPATHSTYLE", strconv.ParseBool)
+	envValue(r, &c.Destination.S3.MultipartThreshold, "DESTINATION_S3_MULTIPARTTHRESHOLD", parseInt64)
+	envValue(r, &c.Destination.S3.PartSize, "DESTINATION_S3_PARTSIZE", parseInt64)
+	r.text(&c.Destination.GCS.Bucket, "DESTINATION_GCS_BUCKET")
+	r.text(&c.Destination.GCS.Endpoint, "DESTINATION_GCS_ENDPOINT")
+	r.text(&c.Destination.Azure.Account, "DESTINATION_AZURE_ACCOUNT")
+	r.text(&c.Destination.Azure.Container, "DESTINATION_AZURE_CONTAINER")
+	r.text(&c.Destination.Azure.Endpoint, "DESTINATION_AZURE_ENDPOINT")
+	r.secret(&c.Destination.Azure.ConnectionString, "DESTINATION_AZURE_CONNECTIONSTRING")
+	r.text(&c.Destination.Azure.SubscriptionID, "DESTINATION_AZURE_SUBSCRIPTIONID")
+	r.text(&c.Destination.Azure.ResourceGroup, "DESTINATION_AZURE_RESOURCEGROUP")
+	r.text(&c.Destination.Retention.Mode, "DESTINATION_RETENTION_MODE")
+	envValue(r, &c.Destination.Retention.Days, "DESTINATION_RETENTION_DAYS", strconv.Atoi)
 
-	envStr(&c.Destination.Type, "DESTINATION_TYPE")
-	envStr(&c.Destination.S3.Bucket, "DESTINATION_S3_BUCKET")
-	envStr(&c.Destination.S3.Region, "DESTINATION_S3_REGION")
-	envStr(&c.Destination.S3.Endpoint, "DESTINATION_S3_ENDPOINT")
-	envBool(&c.Destination.S3.UsePathStyle, "DESTINATION_S3_USEPATHSTYLE")
-	envInt64(&c.Destination.S3.MultipartThreshold, "DESTINATION_S3_MULTIPARTTHRESHOLD")
-	envInt64(&c.Destination.S3.PartSize, "DESTINATION_S3_PARTSIZE")
-	envStr(&c.Destination.GCS.Bucket, "DESTINATION_GCS_BUCKET")
-	envStr(&c.Destination.GCS.Endpoint, "DESTINATION_GCS_ENDPOINT")
-	envStr(&c.Destination.Azure.Account, "DESTINATION_AZURE_ACCOUNT")
-	envStr(&c.Destination.Azure.Container, "DESTINATION_AZURE_CONTAINER")
-	envStr(&c.Destination.Azure.Endpoint, "DESTINATION_AZURE_ENDPOINT")
-	envSecret(&c.Destination.Azure.ConnectionString, "DESTINATION_AZURE_CONNECTIONSTRING")
-	envStr(&c.Destination.Azure.SubscriptionID, "DESTINATION_AZURE_SUBSCRIPTIONID")
-	envStr(&c.Destination.Azure.ResourceGroup, "DESTINATION_AZURE_RESOURCEGROUP")
-	envStr(&c.Destination.Retention.Mode, "DESTINATION_RETENTION_MODE")
-	envInt(&c.Destination.Retention.Days, "DESTINATION_RETENTION_DAYS")
+	envValue(r, &c.Backup.Concurrency, "BACKUP_CONCURRENCY", strconv.Atoi)
+	envValue(r, &c.Backup.Resume, "BACKUP_RESUME", strconv.ParseBool)
+	envValue(r, &c.Backup.LFS, "BACKUP_LFS", strconv.ParseBool)
+	r.list(&c.Backup.Recopy, "BACKUP_RECOPY")
 
-	envInt(&c.Backup.Concurrency, "BACKUP_CONCURRENCY")
-	envBool(&c.Backup.Resume, "BACKUP_RESUME")
-	envBool(&c.Backup.LFS, "BACKUP_LFS")
-	envList(&c.Backup.Recopy, "BACKUP_RECOPY")
+	r.text(&c.Manifest.SigningKeyPath, "MANIFEST_SIGNINGKEYPATH")
+	r.text(&c.Manifest.PublicKeyPath, "MANIFEST_PUBLICKEYPATH")
+	r.secret(&c.Manifest.SigningKey, "MANIFEST_SIGNING_KEY")
 
-	envStr(&c.Manifest.SigningKeyPath, "MANIFEST_SIGNINGKEYPATH")
-	envStr(&c.Manifest.PublicKeyPath, "MANIFEST_PUBLICKEYPATH")
-	envSecret(&c.Manifest.SigningKey, "MANIFEST_SIGNING_KEY")
+	r.text(&c.Metrics.TextfilePath, "METRICS_TEXTFILEPATH")
+	envValue(r, &c.Encryption.Enabled, "ENCRYPTION_ENABLED", strconv.ParseBool)
+	r.secret(&c.Encryption.Key, "ENCRYPTION_KEY")
 
-	envStr(&c.Metrics.TextfilePath, "METRICS_TEXTFILEPATH")
-	envBool(&c.Encryption.Enabled, "ENCRYPTION_ENABLED")
-	envSecret(&c.Encryption.Key, "ENCRYPTION_KEY")
-
-	envBool(&c.WORM.Require, "WORM_REQUIRE")
-	envStr(&c.Log.Level, "LOG_LEVEL")
-	envStr(&c.Log.Format, "LOG_FORMAT")
+	envValue(r, &c.WORM.Require, "WORM_REQUIRE", strconv.ParseBool)
+	r.text(&c.Log.Level, "LOG_LEVEL")
+	r.text(&c.Log.Format, "LOG_FORMAT")
 }
 
 // azureAccount is Azure's rule for a storage account name.
@@ -257,9 +263,32 @@ func (c *Config) Validate() error {
 	switch c.Source.Type {
 	case "github", "gitlab":
 	default:
-		return fmt.Errorf("source.type %q unsupported (github | gitlab)", c.Source.Type)
+		return fmt.Errorf("source.type %s unsupported (github | gitlab)", shown(c.Source.Type))
+	}
+	// A malformed pattern matches nothing, so a repository it was meant to include would go without
+	// a backup, and the sources drop the error.
+	for _, pattern := range slices.Concat(c.Source.Include, c.Source.Exclude) {
+		if _, err := path.Match(pattern, ""); err != nil {
+			return fmt.Errorf("source.include or source.exclude: %q is not a valid pattern", pattern)
+		}
 	}
 	return c.ValidateDestination()
+}
+
+// ValidateLog checks the log block. It is apart from Validate because the log is built before
+// anything else is checked, with --log-level and --log-format already applied.
+func (c *Config) ValidateLog() error {
+	switch strings.ToLower(strings.TrimSpace(c.Log.Level)) {
+	case "", "debug", "info", "warn", "warning", "error":
+	default:
+		return fmt.Errorf("log.level %s must be debug, info, warn or error", shown(c.Log.Level))
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Log.Format)) {
+	case "", "json", "text":
+	default:
+		return fmt.Errorf("log.format %s must be json or text", shown(c.Log.Format))
+	}
+	return nil
 }
 
 // ValidateDestination checks the destination block alone, retention included, and nothing about
@@ -295,12 +324,12 @@ func (c *Config) ValidateDestination() error {
 			return errors.New("destination.azure.account must be a storage account name: 3 to 24 lowercase letters and digits")
 		}
 	default:
-		return fmt.Errorf("destination.type %q unsupported (s3 | gcs | azure)", c.Destination.Type)
+		return fmt.Errorf("destination.type %s unsupported (s3 | gcs | azure)", shown(c.Destination.Type))
 	}
 	switch strings.ToUpper(strings.TrimSpace(c.Destination.Retention.Mode)) {
 	case "COMPLIANCE", "GOVERNANCE":
 	default:
-		return fmt.Errorf("destination.retention.mode %q must be COMPLIANCE or GOVERNANCE", c.Destination.Retention.Mode)
+		return fmt.Errorf("destination.retention.mode %s must be COMPLIANCE or GOVERNANCE", shown(c.Destination.Retention.Mode))
 	}
 	if c.Destination.Retention.Days <= 0 {
 		return fmt.Errorf("destination.retention.days must be > 0 (got %d)", c.Destination.Retention.Days)
@@ -401,64 +430,6 @@ func (c *Config) ResolveManifestPublicKey() ([]byte, error) {
 		return b, nil
 	}
 	return nil, fmt.Errorf("no manifest public key: set manifest.publicKeyPath")
-}
-
-func envStr(dst *string, key string) {
-	if v, ok := os.LookupEnv(envPrefix + key); ok {
-		*dst = v
-	}
-}
-
-// envSecret reads a secret and takes it out of the environment, so that a process gitdr starts
-// without choosing its environment, as the cloud SDKs start an AWS credential_process or the Azure
-// CLI, does not inherit it. git never could (gitexec's passedThrough). /proc/<pid>/environ still
-// holds it, since that is the environment gitdr started with; what closes that to other processes
-// is that gitdr is not dumpable (cmd/gitdr).
-func envSecret(dst *redact.Secret, key string) {
-	if v, ok := os.LookupEnv(envPrefix + key); ok {
-		*dst = redact.Secret(v)
-		_ = os.Unsetenv(envPrefix + key)
-	}
-}
-
-func envInt64(dst *int64, key string) {
-	if v, ok := os.LookupEnv(envPrefix + key); ok {
-		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
-			*dst = n
-		}
-	}
-}
-
-func envInt(dst *int, key string) {
-	if v, ok := os.LookupEnv(envPrefix + key); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-			*dst = n
-		}
-	}
-}
-
-func envDuration(dst *time.Duration, key string) {
-	if v, ok := os.LookupEnv(envPrefix + key); ok {
-		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil {
-			*dst = d
-		}
-	}
-}
-
-func envBool(dst *bool, key string) {
-	if v, ok := os.LookupEnv(envPrefix + key); ok {
-		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-			*dst = b
-		}
-	}
-}
-
-// envList reads a comma-separated list (SplitList). Set and empty is an empty list, as it is an
-// empty string for envStr.
-func envList(dst *[]string, key string) {
-	if v, ok := os.LookupEnv(envPrefix + key); ok {
-		*dst = SplitList(v)
-	}
 }
 
 // SplitList splits a comma-separated list, trims the spaces around each item and drops the empty

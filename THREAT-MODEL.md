@@ -145,6 +145,7 @@ Ratings: L/M/H Likelihood times Impact. "Residual" is what remains after the mit
 | STRIDE | Threat | Mitigation | L×I / residual |
 |---|---|---|---|
 | T | Unsafe config (gate disabled, GOVERNANCE, weak retention) | Safe defaults (COMPLIANCE expected, gate on), `doctor` surfaces the actual lock state before the run | M×M / med |
+| T | A misspelt setting asks for a guarantee nobody gives | A key gitdr does not know and a value it cannot read stop the run before anything is written, and name what was meant (`SPEC.md` §6). A misspelt `GITDR_` variable is only a warning, since the prefix is not gitdr's alone | M×M / low |
 | S/E | Who may submit config or trigger a run | Runner RBAC, operator responsibility (§8) | n/a / med |
 
 ## 6. Mapped attack scenarios

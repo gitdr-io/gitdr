@@ -460,6 +460,16 @@ RELEASE.2026-09-22T19-25-18Z.*
   their refs have not moved, so a copy that failed when it was read back is not relied on until its
   refresh. A recopy cannot replace a copy made earlier the same UTC date. The rules are in §11.
   *Added in v0.1.23.*
+- Settings are read or refused. These stop every command before it does anything, with exit code 1:
+  a key in the config file that is not a setting, a second YAML document in it, a value that is not
+  what its setting takes, nothing at all where true or false, a number or a duration belongs, a log
+  level or format gitdr does not have, and an include or exclude pattern that is malformed. The
+  error gives a key's line and full path, or a variable's name, with what it takes, and the setting
+  that was probably meant when one is a letter or two away. It repeats a key or a value whole only
+  when that is shorter than any credential gitdr takes. A `GITDR_` variable gitdr does not read is
+  a warning that names it, because another tool may use the same prefix. *Changed 2026-12-22. Up to
+  v0.1.27 gitdr ignored most of these, so `GITDR_WORM_REQUIRE=yes` or `requrie: true` ran without
+  the guarantee it asked for and nothing said so.*
 - Bounded transfers. gitdr runs git with `http.lowSpeedLimit=1000` and `http.lowSpeedTime=600`,
   so a clone, fetch or `ls-remote` that moves under 1000 bytes a second for ten minutes is
   aborted and its repository fails. Before this, a server that stopped sending while keeping the
