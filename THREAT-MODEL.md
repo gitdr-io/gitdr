@@ -130,7 +130,8 @@ Ratings: L/M/H Likelihood times Impact. "Residual" is what remains after the mit
 ### E5, data store: backups + signed manifest at rest (TB3)
 | STRIDE | Threat | Mitigation | L×I / residual |
 |---|---|---|---|
-| T | Object bytes flipped or swapped | SHA-256 per artifact plus ed25519-signed manifest (`verify` detects it), Object Lock prevents overwrite within retention | L×H / low |
+| T | Object bytes flipped or swapped | SHA-256 per artifact plus ed25519-signed manifest (`verify` detects it). An object lock holds what gitdr stored within retention | L×H / low |
+| T/D | Somebody who can write to the bucket puts another version, or a delete marker, on top of a backup | The lock keeps gitdr's version underneath. With the public key `restore` and `drill` find it by the signed manifest, and `verify` fails and names it (`SPEC.md` §7). On Google and Azure a retention policy refuses the write, unless the bucket or the container keeps versions, and there it has to be put back by hand | M×M / low |
 | R | A forged "good" backup is planted | Manifest signature verified with the operator's public key | L×H / low |
 | I | Bucket read access exposes contents | SSE plus optional client-side encryption (checksums cover ciphertext, so `verify` stays key-free) | M×M / med |
 | D | Retention expires and objects become deletable | Set retention at or above your RPO and threat horizon (operator policy) | M×M / med |
@@ -157,8 +158,9 @@ The headline scenarios, resolved by the controls above.
 - Org wiped or account compromised (E1, E5). Prior backups are in separate, immutable
   storage. Restore from the last good run.
 - Ransomware or compromised CI holds the pipeline plus the destination credential (E3, E4,
-  E5). Create-only credential plus COMPLIANCE retention. Existing objects can't be deleted
-  or overwritten, and new writes can't clobber old ones (`IfNoneMatch`).
+  E5). Create-only credential plus COMPLIANCE retention. What gitdr stored can't be deleted. Another
+  tool with the same credential can put a version on top of it, and a restore with the public key
+  reads the one underneath.
 - Tamper with backups at rest (E5). Checksums plus signed manifest detect it, and
   immutability prevents it within the window.
 - Supply-chain attack on gitdr (E6). Verify cosign signatures and provenance before you

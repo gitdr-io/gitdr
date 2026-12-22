@@ -69,6 +69,9 @@ func runVerify(ctx context.Context, args []string) int {
 			for _, f := range res.Failures {
 				fmt.Printf("  FAIL %s\n", f)
 			}
+			if len(res.WrittenOver) > 0 {
+				fmt.Println("note: restore and drill read what gitdr stored from underneath, so an object that was only written over does not stop them")
+			}
 			if res.SourceLacked != "" {
 				fmt.Println("note:", res.SourceLacked)
 			}
@@ -90,8 +93,12 @@ func verifyDrill(ctx context.Context, deps pipeline.VerifyDeps, key, output stri
 		if output == "json" {
 			b, _ := json.MarshalIndent(res, "", "  ")
 			fmt.Println(string(b))
-		} else if res.SignatureValid {
-			fmt.Printf("signature valid, signed by the key in this config\n")
+		} else if over := pipeline.SayWrittenOver(res.WrittenOver); res.SignatureValid || over != "" {
+			if over != "" {
+				fmt.Println("FAIL", over)
+			} else {
+				fmt.Printf("signature valid, signed by the key in this config\n")
+			}
 			fmt.Println(drillVerifySummary(res))
 			for _, f := range res.Failures {
 				fmt.Printf("  FAIL %s\n", f)

@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"gitdr.io/gitdr/internal/crypto"
 	"gitdr.io/gitdr/internal/dest"
@@ -33,6 +35,11 @@ type VerifyResult struct {
 	ArtifactsChecked int      `json:"artifactsChecked"`
 	ArtifactsOK      int      `json:"artifactsOk"`
 	Failures         []string `json:"failures,omitempty"`
+	// WrittenOver is the objects of this copy that something was put on top of later, sorted by key,
+	// with the version that is still what gitdr stored (writtenover.go). Each is one of Failures too.
+	// The manifest and its signature can be among them. SignatureValid is then still about what is
+	// stored under the manifest's key now, and the artifacts were held to the manifest underneath.
+	WrittenOver []WrittenOver `json:"writtenOver,omitempty"`
 	// SourceLacked says which copies lack LFS objects because the source did not have them, in one
 	// line, "" when none does. Not a failure, and out of the JSON like RestoreResult.Verification:
 	// the manifest names each object.
@@ -41,6 +48,9 @@ type VerifyResult struct {
 
 // Verify checks the manifest's Ed25519 signature, then re-reads every referenced
 // artifact and recomputes its SHA-256 against the manifest. Read-only.
+//
+// What is stored under a key now is what counts. An object somebody wrote over fails the verify, and
+// when the store still has what gitdr stored, the failure says so and names the version.
 //
 // It reads at most maxManifestBytes of the manifest, the cap every other reader has. It used to
 // read the whole object, so verify read a manifest that restore and drill then refused, and a
@@ -54,32 +64,96 @@ func Verify(ctx context.Context, d VerifyDeps, manifestKey string) (*VerifyResul
 func verifyWithin(ctx context.Context, d VerifyDeps, manifestKey string, limit int64) (*VerifyResult, error) {
 	log := orDefault(d.Logger)
 	res := &VerifyResult{ManifestKey: manifestKey}
+	under := &underneath{log: log}
 
+	m, err := storedManifest(ctx, d, manifestKey, limit, res)
+	if err != nil {
+		raw, why := under.signed(ctx, d.Dest, manifestKey, limit, func(doc, sig []byte) error {
+			if err := signatureHolds(d.PublicKey, doc, sig); err != nil {
+				return err
+			}
+			found, err := manifestToVerify(doc, manifestKey)
+			m = found
+			return err
+		})
+		if raw == nil {
+			err = besides(err, why)
+			// Where the signature holds, and the document is refused for what it is, nothing else in
+			// the result says that anything is wrong.
+			if res.SignatureValid {
+				res.Failures = []string{err.Error()}
+			}
+			return res, err
+		}
+		res.Failures = nil // the finding says it better
+		for _, w := range under.all() {
+			res.Failures = append(res.Failures, w.finding())
+		}
+	}
+	docs := len(res.Failures)
+
+	var lacked sourceLacked
+	for _, e := range m.Repos {
+		lacked.add(e.Slug, len(e.LFSMissing))
+	}
+	if res.SourceLacked = lacked.String(); lacked.copies > 0 {
+		log.Warn("copies this manifest relies on lack LFS objects, because the source did not have them",
+			"manifest", manifestKey, "missing", lacked.objects, "copies", lacked.copies, "first", lacked.first)
+	}
+	checks := readBack(ctx, d.Dest, under, m.Repos, d.Concurrency)
+	res.ArtifactsChecked = len(checks)
+	for _, c := range checks {
+		if !c.ok {
+			res.Failures = append(res.Failures, c.failure)
+			continue
+		}
+		res.ArtifactsOK++
+	}
+	res.WrittenOver = under.all()
+
+	switch bad := len(checks) - res.ArtifactsOK; {
+	case docs > 0:
+		return res, fmt.Errorf("verify: the manifest or its signature was written over, and %d artifact failure(s)", bad)
+	case bad > 0:
+		return res, fmt.Errorf("verify: %d artifact failure(s)", bad)
+	}
+	log.Info("verify ok", "manifest", manifestKey, "artifacts", res.ArtifactsOK)
+	return res, nil
+}
+
+// storedManifest reads what is stored under manifestKey now, and puts in res whether the signature
+// beside it holds.
+func storedManifest(ctx context.Context, d VerifyDeps, manifestKey string, limit int64, res *VerifyResult) (*Manifest, error) {
 	canon, err := readCapped(ctx, d.Dest, manifestKey, limit)
 	var large *objectTooLarge
 	if errors.As(err, &large) {
-		return res, fmt.Errorf("read manifest: %s is larger than the %s this engine reads", manifestKey, mib(limit))
+		return nil, fmt.Errorf("read manifest: %s is larger than the %s this engine reads", manifestKey, mib(limit))
 	}
 	if err != nil {
-		return res, fmt.Errorf("read manifest: %w", err)
+		return nil, fmt.Errorf("read manifest: %w", err)
 	}
 	sigB64, err := readCapped(ctx, d.Dest, manifestKey+".sig", maxSignatureBytes)
 	if err != nil {
-		return res, fmt.Errorf("read signature: %w", err)
+		return nil, fmt.Errorf("read signature: %w", err)
 	}
 	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sigB64)))
 	if err != nil {
-		return res, fmt.Errorf("decode signature: %w", err)
+		return nil, fmt.Errorf("decode signature: %w", err)
 	}
 	if err := crypto.Verify(d.PublicKey, canon, sig); err != nil {
 		res.Failures = append(res.Failures, "manifest signature invalid")
-		return res, fmt.Errorf("verify: %w", err)
+		return nil, fmt.Errorf("verify: %w", err)
 	}
 	res.SignatureValid = true
+	return manifestToVerify(canon, manifestKey)
+}
 
+// manifestToVerify is the run-manifest in canon, whose signature holds and which was read at
+// manifestKey.
+func manifestToVerify(canon []byte, manifestKey string) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(canon, &m); err != nil {
-		return res, fmt.Errorf("parse manifest: %w", err)
+		return nil, fmt.Errorf("parse manifest: %w", err)
 	}
 	// Refused rather than counted, and this is not pedantry about a field.
 	//
@@ -92,32 +166,13 @@ func verifyWithin(ctx context.Context, d VerifyDeps, manifestKey string, limit i
 	//
 	// A drill report is signed evidence and deserves a real check; it is just not this one.
 	if m.Schema != "" && m.Schema != ManifestSchema && !strings.HasPrefix(m.Schema, "gitdr.manifest/") {
-		return res, fmt.Errorf("%s is a %s document, not a manifest: verify checks manifests, and counting its zero artifacts as a pass would be a green over a document this command cannot read", manifestKey, m.Schema)
+		return nil, fmt.Errorf("%s is a %s document, not a manifest: verify checks manifests, and counting its zero artifacts as a pass would be a green over a document this command cannot read", manifestKey, m.Schema)
 	}
-
-	var lacked sourceLacked
-	for _, e := range m.Repos {
-		lacked.add(e.Slug, len(e.LFSMissing))
+	if misnamed(manifestKey, manifestSuffix, m.FinishedAt) {
+		return nil, fmt.Errorf("%s records a run that finished at %s, so it is not the manifest its name says: somebody put it there with its signature",
+			manifestKey, m.FinishedAt.UTC().Format(time.RFC3339))
 	}
-	if res.SourceLacked = lacked.String(); lacked.copies > 0 {
-		log.Warn("copies this manifest relies on lack LFS objects, because the source did not have them",
-			"manifest", manifestKey, "missing", lacked.objects, "copies", lacked.copies, "first", lacked.first)
-	}
-	checks := readBack(ctx, d.Dest, m.Repos, d.Concurrency)
-	res.ArtifactsChecked = len(checks)
-	for _, c := range checks {
-		if !c.ok {
-			res.Failures = append(res.Failures, c.failure)
-			continue
-		}
-		res.ArtifactsOK++
-	}
-
-	if len(res.Failures) > 0 {
-		return res, fmt.Errorf("verify: %d artifact failure(s)", len(res.Failures))
-	}
-	log.Info("verify ok", "manifest", manifestKey, "artifacts", res.ArtifactsOK)
-	return res, nil
+	return &m, nil
 }
 
 // artifactCheck is what reading one artifact back found: ok once its SHA-256 was seen to be the one
@@ -142,7 +197,7 @@ type artifactCheck struct {
 // reads at once with its own error, so a stopped verify still names every artifact it did not read.
 // A read streams the object through SHA-256, so verify holds a copy buffer per read in flight and
 // never an artifact, whatever its size.
-func readBack(ctx context.Context, d dest.Destination, repos []RepoEntry, limit int) []artifactCheck {
+func readBack(ctx context.Context, d dest.Destination, under *underneath, repos []RepoEntry, limit int) []artifactCheck {
 	n := 0
 	for _, repo := range repos {
 		n += len(repo.Artifacts)
@@ -157,7 +212,7 @@ func readBack(ctx context.Context, d dest.Destination, repos []RepoEntry, limit 
 			sem <- struct{}{}
 			wg.Go(func() {
 				defer func() { <-sem }()
-				checks[slot] = checkArtifact(ctx, d, a)
+				checks[slot] = checkArtifact(ctx, d, under, a)
 			})
 			i++
 		}
@@ -167,26 +222,37 @@ func readBack(ctx context.Context, d dest.Destination, repos []RepoEntry, limit 
 }
 
 // checkArtifact reads one artifact back and checks its SHA-256 against the one the manifest records.
-func checkArtifact(ctx context.Context, d dest.Destination, a ArtifactInfo) artifactCheck {
-	got, err := getSHA(ctx, d, a.Key)
-	if err != nil {
-		return artifactCheck{failure: fmt.Sprintf("%s: %v", a.Key, err)}
+// Only what is stored under its key now can be ok. When that is not it, the failure says whether what
+// gitdr stored is still there underneath.
+func checkArtifact(ctx context.Context, d dest.Destination, under *underneath, a ArtifactInfo) artifactCheck {
+	// Through SHA-256 without buffering it whole, and no further than the size the manifest records.
+	sum := func(r io.Reader) (string, error) {
+		sum, _, err := crypto.SHA256Hex(noMoreThan(r, a.Size))
+		return sum, err
 	}
-	if !strings.EqualFold(got, a.SHA256) {
-		return artifactCheck{failure: fmt.Sprintf("%s: checksum mismatch", a.Key)}
+	got, err := readNewest(ctx, d, a.Key, sum)
+	var longer *objectTooLarge
+	switch {
+	case err == nil && strings.EqualFold(got, a.SHA256):
+		return artifactCheck{ok: true}
+	case err == nil, errors.As(err, &longer):
+		err = errors.New("checksum mismatch")
 	}
-	return artifactCheck{ok: true}
+	over, why := under.artifact(ctx, d, a, sum)
+	if over != nil {
+		return artifactCheck{failure: over.finding()}
+	}
+	return artifactCheck{failure: fmt.Sprintf("%s: %v", a.Key, besides(err, why))}
 }
 
-// getSHA streams an object through SHA-256 without buffering it whole.
-func getSHA(ctx context.Context, d dest.Destination, key string) (string, error) {
+// readNewest opens what is stored at key and hands it to read.
+func readNewest(ctx context.Context, d dest.Destination, key string, read func(io.Reader) (string, error)) (string, error) {
 	rc, err := d.Get(ctx, key)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = rc.Close() }()
-	sum, _, err := crypto.SHA256Hex(rc)
-	return sum, err
+	return read(rc)
 }
 
 // VerifyDrillResult is what a drill report says about itself, once its signature has held.
@@ -211,6 +277,10 @@ type VerifyDrillResult struct {
 	// Repositories the report records as not coming back, named so a reader has something to act
 	// on rather than a count to trust.
 	Failures []string `json:"failures,omitempty"`
+	// WrittenOver is the report, its signature or both, when something was put on top of them later.
+	// SignatureValid is then still about what is stored under the key now, and the other fields are of
+	// the report underneath.
+	WrittenOver []WrittenOver `json:"writtenOver,omitempty"`
 }
 
 // VerifyDrill checks a drill report's Ed25519 signature and reports what the document claims.
@@ -225,33 +295,28 @@ type VerifyDrillResult struct {
 // running the container from cron, who has no account at all, with the same command.
 func VerifyDrill(ctx context.Context, d VerifyDeps, drillKey string) (*VerifyDrillResult, error) {
 	res := &VerifyDrillResult{DrillKey: drillKey}
-
-	canon, err := readCapped(ctx, d.Dest, drillKey, maxManifestBytes)
+	r, err := storedDrillReport(ctx, d, drillKey, res)
 	if err != nil {
-		return res, fmt.Errorf("read drill report: %w", err)
-	}
-	sigB64, err := readCapped(ctx, d.Dest, drillKey+".sig", maxSignatureBytes)
-	if err != nil {
-		return res, fmt.Errorf("read signature: %w", err)
-	}
-	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sigB64)))
-	if err != nil {
-		return res, fmt.Errorf("decode signature: %w", err)
-	}
-	if err := crypto.Verify(d.PublicKey, canon, sig); err != nil {
-		return res, fmt.Errorf("verify: %w", err)
-	}
-	res.SignatureValid = true
-
-	var r DrillReport
-	if err := json.Unmarshal(canon, &r); err != nil {
-		return res, fmt.Errorf("parse drill report: %w", err)
-	}
-	// The mirror of the refusal in Verify. A manifest unmarshals into a DrillReport as happily as
-	// the reverse, and reporting "0 of 0 restored, signature valid" over one would be the same
-	// green on a document this command cannot read.
-	if r.Schema != DrillSchema {
-		return res, fmt.Errorf("%s is a %q document, not a drill report: use `gitdr verify -manifest` for a manifest", drillKey, r.Schema)
+		under := &underneath{log: orDefault(d.Logger)}
+		raw, why := under.signed(ctx, d.Dest, drillKey, maxManifestBytes, func(doc, sig []byte) error {
+			if err := signatureHolds(d.PublicKey, doc, sig); err != nil {
+				return err
+			}
+			found, err := drillReportToVerify(doc, drillKey)
+			r = found
+			return err
+		})
+		if raw == nil {
+			return res, besides(err, why)
+		}
+		// It fails all the same: what is stored under the key now is not the report. What it says is
+		// read from the one that is.
+		res.WrittenOver = under.all()
+		says := make([]string, len(res.WrittenOver))
+		for i, w := range res.WrittenOver {
+			says[i] = w.finding()
+		}
+		err = fmt.Errorf("verify: %s", strings.Join(says, "; "))
 	}
 
 	res.Schema, res.DrillID, res.ManifestKey = r.Schema, r.DrillID, r.ManifestKey
@@ -262,5 +327,47 @@ func VerifyDrill(ctx context.Context, d VerifyDeps, drillKey string) (*VerifyDri
 			res.Failures = append(res.Failures, fmt.Sprintf("%s: %s", repo.Slug, repo.Error))
 		}
 	}
-	return res, nil
+	return res, err
+}
+
+// storedDrillReport reads what is stored under drillKey now, and puts in res whether the signature
+// beside it holds.
+func storedDrillReport(ctx context.Context, d VerifyDeps, drillKey string, res *VerifyDrillResult) (*DrillReport, error) {
+	canon, err := readCapped(ctx, d.Dest, drillKey, maxManifestBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read drill report: %w", err)
+	}
+	sigB64, err := readCapped(ctx, d.Dest, drillKey+".sig", maxSignatureBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read signature: %w", err)
+	}
+	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sigB64)))
+	if err != nil {
+		return nil, fmt.Errorf("decode signature: %w", err)
+	}
+	if err := crypto.Verify(d.PublicKey, canon, sig); err != nil {
+		return nil, fmt.Errorf("verify: %w", err)
+	}
+	res.SignatureValid = true
+	return drillReportToVerify(canon, drillKey)
+}
+
+// drillReportToVerify is the drill report in canon, whose signature holds and which was read at
+// drillKey.
+func drillReportToVerify(canon []byte, drillKey string) (*DrillReport, error) {
+	var r DrillReport
+	if err := json.Unmarshal(canon, &r); err != nil {
+		return nil, fmt.Errorf("parse drill report: %w", err)
+	}
+	// The mirror of the refusal in Verify. A manifest unmarshals into a DrillReport as happily as
+	// the reverse, and reporting "0 of 0 restored, signature valid" over one would be the same
+	// green on a document this command cannot read.
+	if r.Schema != DrillSchema {
+		return nil, fmt.Errorf("%s is a %q document, not a drill report: use `gitdr verify -manifest` for a manifest", drillKey, r.Schema)
+	}
+	if misnamed(drillKey, drillSuffix, r.FinishedAt) {
+		return nil, fmt.Errorf("%s records a drill that finished at %s, so it is not the report its name says: somebody put it there with its signature",
+			drillKey, r.FinishedAt.UTC().Format(time.RFC3339))
+	}
+	return &r, nil
 }

@@ -575,8 +575,10 @@ LFS. Git data restores faithfully.
 
 Four checks run, and they are not the same check:
 
-- **SHA-256 against the `.sha256` sidecar**, which the signed manifest covers. This is the
-  integrity guarantee: any changed byte fails here.
+- **SHA-256 against the signed manifest**, or without the public key against the `.sha256` sidecar,
+  which is not signed. This is the integrity guarantee: any changed byte fails here. *Changed
+  2026-12-22. Up to v0.1.27 a restore with the key read the sidecar as well, so a sidecar somebody
+  had written over stopped the restore of a bundle that was right.*
 - **`git bundle verify`**, which reads the bundle's header — format, prerequisites, refs — and
   stops. It does not read the packfile body, so it is a structural check, not an integrity one.
   Git also refuses to run it outside a repository, so gitdr runs it from a scratch one.
@@ -679,6 +681,48 @@ restored at all.
 
 *Added in v0.1.20. The manifest and `--output json` are unchanged.*
 
+### An object that was written over
+
+gitdr writes a key once, and that binds gitdr alone. In a bucket with versions, whoever else can
+write can put another version on top of an object, or a delete marker, and a read of the key then
+gets that. An object lock holds the version gitdr stored, not the key, so that version is still
+there, underneath.
+
+With the public key, `restore`, `verify` and `drill` look for it when what is on top is not what was
+signed for. A version is taken only when it is the thing the signature names: a bundle or an LFS
+archive by the checksum in the signed manifest, a manifest or a drill report by its own signature and
+the moment in its name. When a version was written and by whom counts for nothing, so one that
+somebody planted is never taken. The oldest is read first, since gitdr writes only where nothing is
+stored, and at most 20 of one object are read.
+
+- `restore` and `drill` use what they found, pass, and say so.
+- `verify` fails, because somebody did it, and its finding names the version that is still good.
+- `backup` does not look. A previous manifest it cannot rely on costs it a full copy.
+- Without the public key nothing says which version is gitdr's, and nothing looks.
+
+Each of the three lists what it found in `writtenOver`, sorted by key:
+
+| field | meaning |
+|---|---|
+| `key` | the object |
+| `versionId` | the version that holds what gitdr stored, as the store names it |
+| `at` | when the version right on top of it was written, by the store's clock. Absent when the store did not say |
+| `deleted` | `true` when that one is a delete marker |
+
+`writtenOver` is absent when there was nothing. In `verify` each of them is in `failures` too, and
+`signatureValid` stays what it was, the signature over what is stored under the key now. Looking takes
+`s3:ListBucketVersions` and `s3:GetObjectVersion`, or `listFiles` and `readFiles` on a Backblaze B2
+key. A copy nobody touched costs no request for it, and a refusal is added to the error.
+
+This is S3 and what speaks S3. Google Cloud Storage and Azure refuse a write over an object that a
+bucket retention policy or a container policy holds, so nothing gets on top of it. Two settings let
+one through: Object Versioning on a Google bucket, and version-level immutability on an Azure
+container. There the copy is underneath as well and gitdr does not look for it, so put it back first
+(`RESTORE-RUNBOOK.md`).
+
+*Added 2026-12-22. Up to v0.1.27 all three failed on such an object, with the good version in the
+bucket. `gitdr.manifest/v5` is unchanged, and `gitdr.drill/v1` but for the optional `writtenOver`.*
+
 ## 8. Supply chain and build
 
 - Minimal pinned dependencies, committed `go.sum`, `-mod=readonly`, reproducible builds.
@@ -723,8 +767,8 @@ One kind of field joins a versioned document without a new version: an optional 
 can ignore and still read every other field as before, and whose absence states one fact, given in
 its dated note and true of every document of that version, never that the engine was too old to
 say. A change to an existing field is not covered. `unavailable` in `gitdr.meta/v1` joined this
-way, and so do `lfsMissing` in `gitdr.manifest/v5` and `copyManifestKey`, `sampledBy` and
-`lfsObjectsMissing` in `gitdr.drill/v1`. *Written down 2026-12-22.*
+way, and so do `lfsMissing` in `gitdr.manifest/v5` and `copyManifestKey`, `sampledBy`,
+`lfsObjectsMissing` and `writtenOver` in `gitdr.drill/v1`. *Written down 2026-12-22.*
 
 v2 records the immutability observed at write time, since gitdr now writes to non-WORM
 destinations too (§4). `destination.wormImmutable` and `wormDetails` capture it. The
@@ -1419,9 +1463,9 @@ Wikis are a separate git repository and are out of scope for the metadata dump.
 |---|---|
 | `backup`  | the run-manifest above, plus `manifestKey` |
 | `drill`   | the drill report (`gitdr.drill/v1`), plus `reportKey` and `reportNotWritten` |
-| `restore` | `{ "bundleKey", "sha256", "outDir", "verified", "lfsObjectsMissing" }` (below) |
-| `verify`  | `{ "manifestKey", "signatureValid", "artifactsChecked", "artifactsOk", "failures": [...] }` |
-| `verify -drill` | `{ "drillKey", "signatureValid", "schema", "drillId", "manifestKey", "manifestSigned", "status", "eligible", "drilled", "failures": [...] }` |
+| `restore` | `{ "bundleKey", "sha256", "outDir", "verified", "lfsObjectsMissing", "writtenOver": [...] }` (below) |
+| `verify`  | `{ "manifestKey", "signatureValid", "artifactsChecked", "artifactsOk", "failures": [...], "writtenOver": [...] }` |
+| `verify -drill` | `{ "drillKey", "signatureValid", "schema", "drillId", "manifestKey", "manifestSigned", "status", "eligible", "drilled", "failures": [...], "writtenOver": [...] }` |
 | `doctor`  | `gitdr.doctor/v1`: `{ "schema", "ok", "checks": [ { "name", "ok", "detail" } ] }`, the `worm` check with `verdict`, `mode` and `code`, the `retention` check with `observed` (below) |
 
 `verified` says that everything the copy holds came back as it was stored. `lfsObjectsMissing` is how
@@ -1429,6 +1473,13 @@ many LFS objects the signed manifest says the source did not have when the copy 
 names none. Above 0, the files of those objects came back as git-lfs pointers. It is absent from a
 restore without the public key, which reads no manifest. *Added 2026-12-22. Up to v0.1.27 there was
 no copy without them.*
+
+`writtenOver` is the objects that something was put on top of, with the version that is still what
+gitdr stored (§7). It is absent when there were none. *Added 2026-12-22.*
+
+`verify` and `verify -drill` refuse a document whose name is not the moment it records, as `restore`
+and `drill` do. An older run's manifest, stored with its signature over a newer one, used to verify.
+*Changed 2026-12-22.*
 
 `verify -drill <key>` checks a drill report's signature and reports what the document claims.
 It reads nothing back out of the bucket, which is why it has no artifact count: reusing

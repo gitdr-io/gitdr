@@ -90,6 +90,9 @@ func runRestore(ctx context.Context, args []string) int {
 		fmt.Printf("refs: %d of %d declared by the bundle present at the same commit\n",
 			res.Refs.Matched, res.Refs.Declared)
 		fmt.Println(res.Verification)
+		if s := pipeline.SayWrittenOver(res.WrittenOver); s != "" {
+			fmt.Println("note:", s)
+		}
 	}
 	return 0
 }

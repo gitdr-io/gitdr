@@ -92,6 +92,10 @@ import (
 // bump and a note in SPEC.md.
 const DrillSchema = "gitdr.drill/v1"
 
+// drillSuffix ends the key of every drill report. Before it is the UTC second the drill finished, as in
+// a manifest's name.
+const drillSuffix = ".drill.json"
+
 // DrillDeps are the inputs to a drill.
 type DrillDeps struct {
 	Dest          dest.Destination
@@ -159,6 +163,11 @@ type DrillReport struct {
 	// earlier, which were in slug order too.
 	SampledBy string      `json:"sampledBy,omitempty"`
 	Repos     []DrillRepo `json:"repos"`
+	// WrittenOver is the objects the drill read from underneath something that was put on top of them,
+	// sorted by key: manifests, bundles and LFS archives (writtenover.go). The copies restore, and
+	// somebody who should not have written over them. Absent when there was none, which is true of
+	// every report up to v0.1.27: a drill failed on such an object.
+	WrittenOver []WrittenOver `json:"writtenOver,omitempty"`
 }
 
 // SourceLacked says which of the drilled copies lack LFS objects because the source did not have
@@ -236,13 +245,15 @@ func Drill(ctx context.Context, d DrillDeps, req DrillRequest) (*DrillResult, er
 		log = slog.New(slog.DiscardHandler)
 	}
 	started := now().UTC()
+	under := &underneath{log: log}
 
-	key, m, signed, err := loadManifestForDrill(ctx, d, req, started)
+	key, m, signed, err := loadManifestForDrill(ctx, d, req, started, under)
 	if err != nil {
 		return nil, err
 	}
 
 	copies := newDrillCopies(d, key, m, log)
+	copies.search.under = under
 	eligible := make([]RepoEntry, 0, len(m.Repos))
 	for _, e := range m.Repos {
 		if copies.protected(ctx, e) {
@@ -273,7 +284,7 @@ func Drill(ctx context.Context, d DrillDeps, req DrillRequest) (*DrillResult, er
 		if made, err := copies.of(ctx, entry); err != nil {
 			res = DrillRepo{Slug: entry.Slug, Status: StatusFailed, Error: err.Error(), SourceRefs: len(entry.Refs)}
 		} else {
-			res = drillOne(ctx, d, req, made, m, signed, log)
+			res = drillOne(ctx, d, req, made, m, signed, log, under)
 			if made.manifestKey != key {
 				res.CopyManifestKey = made.manifestKey
 			}
@@ -286,6 +297,7 @@ func Drill(ctx context.Context, d DrillDeps, req DrillRequest) (*DrillResult, er
 
 	report.FinishedAt = now().UTC()
 	report.Status = statusString(allOK)
+	report.WrittenOver = under.all()
 
 	// Both failures are surfaced, and the repository verdict is the one that decides the exit
 	// code. Storing the report first and returning early would report a drill that found a
@@ -427,7 +439,7 @@ func (c *drillCopies) find(ctx context.Context, e RepoEntry) ([]string, *recorde
 
 // drillOne restores one copy and compares what came back. made is the copy and the manifest of the
 // run that made it: the drilled one, or an earlier one the drilled run relied on.
-func drillOne(ctx context.Context, d DrillDeps, req DrillRequest, made recordedCopy, m *Manifest, signed bool, log *slog.Logger) DrillRepo {
+func drillOne(ctx context.Context, d DrillDeps, req DrillRequest, made recordedCopy, m *Manifest, signed bool, log *slog.Logger, under *underneath) DrillRepo {
 	entry := made.entry
 	out := DrillRepo{Slug: entry.Slug, Status: StatusSuccess, SourceRefs: len(entry.Refs), LFSObjectsMissing: len(entry.LFSMissing)}
 
@@ -452,7 +464,7 @@ func drillOne(ctx context.Context, d DrillDeps, req DrillRequest, made recordedC
 	} else {
 		bundleKey, _, lfsKey := artifactKeys(host, owner, name, date)
 		c := recordedChecks(made.manifestKey, d.PublicKey, entry, bundleKey, lfsKey)
-		if c.bundleSHA == "" {
+		if c.bundle.SHA256 == "" {
 			out.Status = StatusFailed
 			out.Error = fmt.Sprintf("the manifest %s records no bundle at %s", made.manifestKey, bundleKey)
 			return out
@@ -479,6 +491,7 @@ func drillOne(ctx context.Context, d DrillDeps, req DrillRequest, made recordedC
 		OutDir:     path.Join(dir, name),
 		verified:   verified,
 		unverified: unverified,
+		under:      under,
 	})
 	if err != nil {
 		out.Status = StatusFailed
@@ -573,7 +586,7 @@ func splitArtifactKey(key string) (host, owner, name, date string, ok bool) {
 // Refused, not recorded. Drilling a manifest whose signature does not match, or a signed document
 // that is not a manifest, or a copy of an old manifest under a newer name, would produce evidence
 // about something other than what the report names, which is worse than no evidence.
-func loadManifestForDrill(ctx context.Context, d DrillDeps, req DrillRequest, now time.Time) (string, *Manifest, bool, error) {
+func loadManifestForDrill(ctx context.Context, d DrillDeps, req DrillRequest, now time.Time, under *underneath) (string, *Manifest, bool, error) {
 	key := req.ManifestKey
 	if key == "" {
 		dir := path.Join(req.Host, req.Owner, "manifests")
@@ -586,7 +599,7 @@ func loadManifestForDrill(ctx context.Context, d DrillDeps, req DrillRequest, no
 		}
 		key = newest
 	}
-	m, err := loadManifest(ctx, d.Dest, d.PublicKey, key)
+	m, err := loadManifest(ctx, d.Dest, d.PublicKey, key, under)
 	if err != nil {
 		return "", nil, false, err
 	}
@@ -613,7 +626,7 @@ func uploadDrill(ctx context.Context, d DrillDeps, report *DrillReport, req Dril
 		return "", err
 	}
 	base := path.Dir(path.Dir(report.ManifestKey)) // {host}/{namespace}, or {host} when the manifest is filed there
-	key := path.Join(base, "drills", report.FinishedAt.UTC().Format("20060102T150405Z")+".drill.json")
+	key := path.Join(base, "drills", report.FinishedAt.UTC().Format(manifestStamp)+drillSuffix)
 	ret := reportRetention(ctx, d, report.FinishedAt, log)
 
 	// Retried like every other write in the pipeline. A drill is the most expensive command in

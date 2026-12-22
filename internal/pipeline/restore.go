@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -61,6 +62,10 @@ type RestoreRequest struct {
 	// no public key sets it, and its report says that the manifest was not checked. All a restore
 	// takes from it is which LFS objects the source did not have.
 	unverified *RepoEntry
+
+	// under keeps what a drill reads from underneath, over all its restores and the manifests it read
+	// for them. Nil is a restore on its own.
+	under *underneath
 }
 
 // artifactKeys names one repository's dated artifacts: the bundle, its checksum sidecar and
@@ -81,6 +86,10 @@ type RestoreResult struct {
 	// object is one of these came back as its pointer. Nil when no manifest was read, as in a restore
 	// without the public key.
 	LFSObjectsMissing *int `json:"lfsObjectsMissing,omitempty"`
+	// WrittenOver is the objects this restore read from underneath something that was put on top of
+	// them, sorted by key (writtenover.go). Absent when there was none, which is true of every restore
+	// up to v0.1.27: it failed on such an object.
+	WrittenOver []WrittenOver `json:"writtenOver,omitempty"`
 	// Verification says in plain words which integrity checks this restore ran, so a
 	// restore that was not checked against the signed manifest announces itself
 	// instead of looking identical to one that was. Deliberately kept out of the JSON:
@@ -99,11 +108,18 @@ type RestoreResult struct {
 // came back, and there is no working tree, so no file of it was read.
 const nothingCheckedOut = "nothing is checked out: the bundle declares no HEAD, since the repository's HEAD named a branch that did not exist when it was copied, and its branches are under refs/remotes/origin/"
 
-// Restore fetches a bundle, verifies its checksum against the stored sidecar (and,
-// when a public key is configured, against the signed run-manifest), checks the
-// bundle, and clones it into OutDir. Read-only against the destination.
+// Restore fetches a bundle, verifies its checksum against the signed run-manifest, or
+// without a public key against the stored sidecar, checks the bundle, and clones it into
+// OutDir. Read-only against the destination.
+//
+// With a public key, an object that is not what the manifest records is looked for among the versions
+// the store keeps of it, and RestoreResult.WrittenOver says which were read from there.
 func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreResult, error) {
 	log := orDefault(d.Logger)
+	under := req.under
+	if under == nil {
+		under = &underneath{log: log}
+	}
 
 	// With a public key the signed manifest is located and its signature verified
 	// before a single artifact byte is trusted. Failing to find or verify one is a
@@ -120,13 +136,13 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 		checks = req.verified
 	case req.ManifestKey != "":
 		var err error
-		req, checks, err = checksFromManifest(ctx, d, req)
+		req, checks, err = checksFromManifest(ctx, d, req, under)
 		if err != nil {
 			return nil, err
 		}
 	case d.PublicKey != nil:
 		var err error
-		checks, err = findRestoreChecks(ctx, d.Dest, d.PublicKey, log, req)
+		checks, err = findRestoreChecks(ctx, d.Dest, d.PublicKey, log, req, under)
 		if err != nil {
 			return nil, err
 		}
@@ -160,9 +176,19 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 
-	// Download the stored object (ciphertext if encrypted) and verify its checksum.
+	// Download the stored object (ciphertext if encrypted) and verify its checksum. With the signed
+	// manifest that is the one it records, over the stored object as backup made it, and nothing else
+	// is asked: the checksum in the .sha256 sidecar is unsigned, and whoever can rewrite the bundle can
+	// rewrite the sidecar with it. Up to v0.1.27 a restore with a key read the sidecar as well, so one
+	// that somebody had written over stopped the restore of a bundle that was right.
 	storedBundle := filepath.Join(tmp, req.Name+".bundle.stored")
-	if err := downloadToFile(ctx, d.Dest, bundleKey, storedBundle); err != nil {
+	var gotSHA string
+	if checks != nil {
+		gotSHA, err = fetchRecorded(ctx, d.Dest, under, "bundle", checks.bundle, checks.manifestKey, storedBundle)
+	} else {
+		gotSHA, err = download(ctx, d.Dest, bundleKey, storedBundle)
+	}
+	if err != nil {
 		return nil, err
 	}
 	// A stored artifact beginning with the envelope magic is encrypted; without a key we
@@ -175,24 +201,16 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 			return nil, fmt.Errorf("%s is encrypted; set the encryption key (GITDR_ENCRYPTION_KEY) to restore", bundleKey)
 		}
 	}
-	wantSHA, err := readSHASidecar(ctx, d.Dest, shaKey, d.EncryptionKey)
-	if err != nil {
-		return nil, err
-	}
-	gotSHA, _, err := crypto.SHA256File(ctx, storedBundle)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.EqualFold(wantSHA, gotSHA) {
-		return nil, fmt.Errorf("checksum mismatch for %s: want %s, got %s", bundleKey, wantSHA, gotSHA)
-	}
-	// The sidecar is unsigned, so the check above catches corruption but not a rewrite
-	// that updated the bundle and the sidecar together. The manifest checksum is under
-	// the signature and closes that. Both cover the stored object, ciphertext when
-	// encrypted, exactly as backup recorded them.
-	if checks != nil && !strings.EqualFold(checks.bundleSHA, gotSHA) {
-		return nil, fmt.Errorf("bundle %s does not match the signed manifest %s: manifest records sha256 %s, the stored object has %s",
-			bundleKey, checks.manifestKey, checks.bundleSHA, gotSHA)
+	// Without a key the sidecar is all there is. It catches corruption, and not a rewrite of both.
+	if checks == nil {
+		wantSHA, err := readSHASidecar(ctx, d.Dest, shaKey, d.EncryptionKey)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(wantSHA, gotSHA) {
+			return nil, fmt.Errorf("checksum mismatch for %s: want %s, got %s. With manifest.publicKeyPath set, a restore looks for the one gitdr stored among the versions the store keeps",
+				bundleKey, wantSHA, gotSHA)
+		}
 	}
 
 	bundlePath := storedBundle
@@ -257,38 +275,29 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 	// LFS: if a tar artifact exists for this date, restore the objects and check out.
 	objs, listErr := d.Dest.List(ctx, lfsKey)
 	lfsStored := listErr == nil && len(objs) > 0
-	if checks != nil {
-		// The signed manifest and the destination must agree on whether this restore
-		// carries LFS data. A recorded tar that is missing would hand back an
-		// incomplete repository; a stored tar the manifest never recorded is not ours
-		// to extract.
-		if checks.lfsSHA != "" && !lfsStored {
-			if listErr != nil {
-				return nil, fmt.Errorf("the signed manifest records %s but listing it failed: %w", lfsKey, listErr)
+	storedLfs := filepath.Join(tmp, req.Name+".lfs.tar.stored")
+	// The signed manifest and the destination must agree on whether this restore carries LFS data. A
+	// recorded tar that is missing would hand back an incomplete repository; a stored tar the manifest
+	// never recorded is not ours to extract. Checked before anything reads the data, the same order the
+	// bundle gets: checksum first, so a tampered archive is refused before it is extracted.
+	switch {
+	case checks != nil && checks.lfs.Key != "":
+		// By its key, whatever the listing shows: one that was deleted can still be there underneath.
+		if _, err := fetchRecorded(ctx, d.Dest, under, "lfs tar", checks.lfs, checks.manifestKey, storedLfs); err != nil {
+			if listErr == nil && !lfsStored {
+				err = fmt.Errorf("the signed manifest records %s but the destination does not have it: %w", lfsKey, err)
 			}
-			return nil, fmt.Errorf("the signed manifest records %s but the destination does not have it", lfsKey)
+			return nil, err
 		}
-		if checks.lfsSHA == "" && lfsStored {
-			return nil, fmt.Errorf("%s exists in the destination but the signed manifest does not record it; refusing to extract it", lfsKey)
+		lfsStored = true
+	case checks != nil && lfsStored:
+		return nil, fmt.Errorf("%s exists in the destination but the signed manifest does not record it; refusing to extract it", lfsKey)
+	case lfsStored:
+		if _, err := download(ctx, d.Dest, lfsKey, storedLfs); err != nil {
+			return nil, err
 		}
 	}
 	if lfsStored {
-		storedLfs := filepath.Join(tmp, req.Name+".lfs.tar.stored")
-		if err := downloadToFile(ctx, d.Dest, lfsKey, storedLfs); err != nil {
-			return nil, err
-		}
-		// Checked before anything reads the data, the same order the bundle gets:
-		// checksum first, so a tampered archive is refused before it is extracted.
-		if checks != nil {
-			gotLfs, _, err := crypto.SHA256File(ctx, storedLfs)
-			if err != nil {
-				return nil, err
-			}
-			if !strings.EqualFold(checks.lfsSHA, gotLfs) {
-				return nil, fmt.Errorf("lfs tar %s does not match the signed manifest %s: manifest records sha256 %s, the stored object has %s",
-					lfsKey, checks.manifestKey, checks.lfsSHA, gotLfs)
-			}
-		}
 		lfsTar := storedLfs
 		if d.EncryptionKey != nil {
 			lfsTar = filepath.Join(tmp, req.Name+".lfs.tar")
@@ -361,7 +370,7 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 		lacking = n
 	}
 
-	res := &RestoreResult{BundleKey: bundleKey, SHA256: gotSHA, OutDir: req.OutDir, Verified: true, Refs: refs}
+	res := &RestoreResult{BundleKey: bundleKey, SHA256: gotSHA, OutDir: req.OutDir, Verified: true, WrittenOver: under.all(), Refs: refs}
 	// Never claim more verification than happened. The restore that could not check
 	// against the signed manifest says so, in the result and in the log.
 	var integrity string
@@ -400,30 +409,52 @@ func Restore(ctx context.Context, d RestoreDeps, req RestoreRequest) (*RestoreRe
 	return res, nil
 }
 
-// restoreChecks are what the signed manifest records for one restore: its checksums, and the LFS
+// restoreChecks are what the signed manifest records for one restore: its artifacts, and the LFS
 // objects the source did not have.
 type restoreChecks struct {
 	manifestKey string
-	bundleSHA   string
-	lfsSHA      string // empty when the manifest records no LFS tar for this repo
+	bundle      ArtifactInfo // zero when the manifest records no such bundle
+	lfs         ArtifactInfo // zero when it records no LFS tar for this repo
 	lfsMissing  []MissingLFS
 	pub         ed25519.PublicKey // the key the manifest was verified with
 }
 
-// recordedChecks is what a verified manifest's entry records for the artifacts at these keys:
-// the bundle's checksum, empty when it records no such bundle, and the LFS archive's, empty when
-// it records none. The LFS objects the source did not have are the entry's.
+// recordedChecks is what a verified manifest's entry records for the artifacts at these keys. The LFS
+// objects the source did not have are the entry's.
 func recordedChecks(manifestKey string, pub ed25519.PublicKey, entry RepoEntry, bundleKey, lfsKey string) restoreChecks {
 	c := restoreChecks{manifestKey: manifestKey, pub: pub, lfsMissing: entry.LFSMissing}
 	for _, a := range entry.Artifacts {
 		switch a.Key {
 		case bundleKey:
-			c.bundleSHA = a.SHA256
+			c.bundle = a
 		case lfsKey:
-			c.lfsSHA = a.SHA256
+			c.lfs = a
 		}
 	}
 	return c
+}
+
+// fetchRecorded downloads the artifact a, as the signed manifest at manifestKey records it, to dst, and
+// returns its SHA-256. What is stored under its key now has to be it, or else a version of it that is
+// still underneath (writtenover.go). An error calls the artifact by its name in words, noun.
+func fetchRecorded(ctx context.Context, d dest.Destination, under *underneath, noun string, a ArtifactInfo, manifestKey, dst string) (string, error) {
+	save := func(r io.Reader) (string, error) { return saveTo(ctx, dst, a.Key, noMoreThan(r, a.Size)) }
+	got, err := readNewest(ctx, d, a.Key, save)
+	var longer *objectTooLarge
+	switch {
+	case err == nil && strings.EqualFold(got, a.SHA256):
+		return got, nil
+	case err == nil:
+		err = fmt.Errorf("checksum mismatch: %s %s does not match the signed manifest %s: manifest records sha256 %s, the stored object has %s",
+			noun, a.Key, manifestKey, a.SHA256, got)
+	case errors.As(err, &longer):
+		err = fmt.Errorf("checksum mismatch: %s %s does not match the signed manifest %s: manifest records %d bytes, the stored object has more",
+			noun, a.Key, manifestKey, a.Size)
+	}
+	if over, why := under.artifact(ctx, d, a, save); over == nil {
+		return "", besides(err, why)
+	}
+	return strings.ToLower(a.SHA256), nil
 }
 
 // checksFromManifest is `restore -manifest`. The named manifest, read through the one loader,
@@ -436,7 +467,7 @@ func recordedChecks(manifestKey string, pub ed25519.PublicKey, entry RepoEntry, 
 //
 // From here the restore takes the path a drill's does: the manifest has been verified once, and
 // every artifact is held to what it records.
-func checksFromManifest(ctx context.Context, d RestoreDeps, req RestoreRequest) (RestoreRequest, *restoreChecks, error) {
+func checksFromManifest(ctx context.Context, d RestoreDeps, req RestoreRequest, under *underneath) (RestoreRequest, *restoreChecks, error) {
 	key := req.ManifestKey
 	if d.PublicKey == nil {
 		return req, nil, fmt.Errorf("restore from %s needs the public key: a manifest is read only once its signature holds; set manifest.publicKeyPath", key)
@@ -444,7 +475,7 @@ func checksFromManifest(ctx context.Context, d RestoreDeps, req RestoreRequest) 
 	if req.Host != "" || req.Date != "" {
 		return req, nil, fmt.Errorf("restore from %s: the host and date come from the manifest, and this request gives its own", key)
 	}
-	m, err := loadManifest(ctx, d.Dest, d.PublicKey, key)
+	m, err := loadManifest(ctx, d.Dest, d.PublicKey, key, under)
 	if err != nil {
 		return req, nil, err
 	}
@@ -505,7 +536,7 @@ func checksFromManifest(ctx context.Context, d RestoreDeps, req RestoreRequest) 
 // shared by several backup jobs holds manifests signed by other keys, and a copy stored under
 // another name is somebody's doing and not this backup's. Skipping trusts nothing, and if nothing
 // records the bundle the restore fails and says how many were passed over.
-func findRestoreChecks(ctx context.Context, d dest.Destination, pub ed25519.PublicKey, log *slog.Logger, req RestoreRequest) (*restoreChecks, error) {
+func findRestoreChecks(ctx context.Context, d dest.Destination, pub ed25519.PublicKey, log *slog.Logger, req RestoreRequest, under *underneath) (*restoreChecks, error) {
 	day, err := time.Parse("2006-01-02", req.Date)
 	if err != nil {
 		return nil, fmt.Errorf("restore: the date %q is not in the form YYYY-MM-DD", req.Date)
@@ -516,6 +547,7 @@ func findRestoreChecks(ctx context.Context, d dest.Destination, pub ed25519.Publ
 	slug := req.Owner + "/" + req.Name
 
 	search := newCopySearch(d, pub, log, func(e RepoEntry) (RepoEntry, bool) { return e, e.Slug == slug })
+	search.under = under
 	found, rep, err := search.find(ctx, dirs, day, slug, []string{bundleKey}, time.Time{})
 	if err != nil {
 		return nil, err
@@ -570,24 +602,27 @@ func fileIsEncrypted(p string) (bool, error) {
 	return crypto.IsEncrypted(buf[:n]), nil
 }
 
-func downloadToFile(ctx context.Context, d dest.Destination, key, dstPath string) error {
-	rc, err := d.Get(ctx, key)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rc.Close() }()
+// download saves what is stored at key to dstPath, and returns its SHA-256.
+func download(ctx context.Context, d dest.Destination, key, dstPath string) (string, error) {
+	return readNewest(ctx, d, key, func(r io.Reader) (string, error) { return saveTo(ctx, dstPath, key, r) })
+}
+
+// saveTo writes r, which reads the object at key, to a new file at dstPath, and returns the SHA-256 of
+// the file, read back.
+func saveTo(ctx context.Context, dstPath, key string, r io.Reader) (string, error) {
 	f, err := os.Create(dstPath)
 	if err != nil {
-		return fmt.Errorf("create %q: %w", dstPath, err)
+		return "", fmt.Errorf("create %q: %w", dstPath, err)
 	}
-	_, err = io.Copy(f, rc)
+	_, err = io.Copy(f, r)
 	if cerr := f.Close(); err == nil {
 		err = cerr // surface a flush error so the checksum runs on a complete file
 	}
 	if err != nil {
-		return fmt.Errorf("download %q: %w", key, err)
+		return "", fmt.Errorf("download %q: %w", key, err)
 	}
-	return nil
+	sum, _, err := crypto.SHA256File(ctx, dstPath)
+	return sum, err
 }
 
 // readSHASidecar reads a `sha256sum`-format sidecar (decrypting it when a key is given)

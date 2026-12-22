@@ -125,6 +125,8 @@ type copySearch struct {
 	// keep is what is worth keeping of an entry, and whether anything is; nil keeps every entry
 	// whole. Refs are most of a manifest, so a caller that reads several drops those it will not use.
 	keep func(RepoEntry) (RepoEntry, bool)
+	// under looks for a manifest that was written over, for a restore and a drill. Nil in a backup.
+	under *underneath
 
 	mu       sync.Mutex
 	listings map[string][]dest.Object
@@ -330,7 +332,8 @@ func (s *copySearch) list(ctx context.Context, prefix string) ([]dest.Object, er
 
 // load reads the manifest f once per search, with the loader's checks, and keeps what the search
 // keeps of its entries and nothing else. One the listing already rules out, because it is past the
-// cap or has no signature, is refused before it is fetched. Called with s.mu held.
+// cap or has no signature, is refused before it is fetched. A listing shows what is on top, so the
+// one gitdr stored can still be underneath any of them. Called with s.mu held.
 func (s *copySearch) load(ctx context.Context, f filedManifest) *searchedManifest {
 	if m, ok := s.loaded[f.key]; ok {
 		return m
@@ -340,21 +343,30 @@ func (s *copySearch) load(ctx context.Context, f filedManifest) *searchedManifes
 	if err == nil && f.unsigned {
 		err = refuseManifest("manifest %s has no signature stored beside it", f.key)
 	}
+	each := func(e RepoEntry) {
+		if s.keep != nil {
+			var ok bool
+			if e, ok = s.keep(e); !ok {
+				return
+			}
+		}
+		// One entry per repository is what a run writes. A second is not believed over the
+		// first.
+		if _, dup := entries[e.Slug]; !dup {
+			entries[e.Slug] = e
+		}
+	}
 	var head manifestHead
 	if err == nil {
-		head, err = readManifestEntries(ctx, s.dst, s.pub, f.key, func(e RepoEntry) {
-			if s.keep != nil {
-				var ok bool
-				if e, ok = s.keep(e); !ok {
-					return
-				}
-			}
-			// One entry per repository is what a run writes. A second is not believed over the
-			// first.
-			if _, dup := entries[e.Slug]; !dup {
-				entries[e.Slug] = e
-			}
-		})
+		head, err = readManifestEntries(ctx, s.dst, s.pub, f.key, each)
+	}
+	if err != nil {
+		if raw, why := s.under.manifest(ctx, s.dst, s.pub, f.key); raw == nil {
+			err = besides(err, why)
+		} else {
+			clear(entries) // what the refused one had
+			head, err = manifestEntriesIn(raw, f.key, each)
+		}
 	}
 	out := &searchedManifest{finishedAt: head.FinishedAt, entries: entries}
 	if err != nil {

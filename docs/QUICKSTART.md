@@ -105,13 +105,16 @@ Left out on purpose: `s3:DeleteObject`, `s3:DeleteObjectVersion`, `s3:AbortMulti
 `s3:PutLifecycleConfiguration`, `s3:PutBucketPolicy`.
 
 Two things a policy cannot stop. `s3:PutObject` can always add a new version under an existing
-key; Object Lock keeps the old one, and `verify` catches the swap by its checksum. And if the
+key; Object Lock keeps the old one, `verify` catches the swap by its checksum, and `restore` reads the
+old one when it has the public key. And if the
 bucket encrypts with SSE-KMS under your own key, add `kms:GenerateDataKey` for writing and
 `kms:Decrypt` for reading, on that key.
 
 An auditor re-running the proof (`verify`, `restore`, `drill -no-report`) needs only
 `s3:ListBucket` on the bucket and `s3:GetObject` on its objects. `verify` alone needs only
-`s3:GetObject`.
+`s3:GetObject`. Give whoever restores `s3:ListBucketVersions` on the bucket and
+`s3:GetObjectVersion` on its objects as well. They are for a copy that somebody wrote over, which is
+the day you need the restore.
 
 **Backblaze B2**, an application key restricted to the bucket:
 
@@ -136,8 +139,8 @@ SDKs and integrations". gitdr never lists buckets, so try without it and add it 
 is refused.
 
 One B2 difference: `writeFiles` also lets a key hide a file through B2's native API. Hiding is
-not deleting, the earlier versions stay and a locked one cannot be removed, but a hidden bundle
-reads as missing until it is unhidden. `verify` reports it.
+not deleting, the earlier versions stay and a locked one cannot be removed. `verify` reports a hidden
+bundle, and `restore` with the public key reads the version underneath.
 
 The auditor's key needs `listFiles,readFiles`.
 

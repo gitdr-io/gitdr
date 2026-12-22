@@ -5,7 +5,6 @@ package pipeline_test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -221,15 +220,12 @@ func TestMinIODrillCoversEveryNight(t *testing.T) {
 		t.Fatalf("delete %s: %v, want a delete marker over the locked version: %+v", gone, err, out)
 	}
 
-	// Until the repository is copied again, a drill of the second night says what is wrong with it.
+	// Until the repository is copied again, a drill of the second night restores it from the version
+	// under the marker, and says so.
 	report, err = drill(second)
-	if !errors.Is(err, pipeline.ErrDrillFailures) {
-		t.Errorf("a drill that relies on the deleted bundle = %v, want %v", err, pipeline.ErrDrillFailures)
-	}
-	for _, repo := range report.Repos {
-		if failed := repo.Status == pipeline.StatusFailed; failed != (repo.Slug == lost) {
-			t.Errorf("%s = %s %q, want only %s failed", repo.Slug, repo.Status, repo.Error, lost)
-		}
+	restored("the second night, with a bundle deleted", report, err, map[string]string{still: first.ManifestKey, lost: first.ManifestKey})
+	if over := report.WrittenOver; len(over) != 1 || over[0].Key != gone || !over[0].Deleted {
+		t.Errorf("writtenOver = %+v, want the delete of %s", over, gone)
 	}
 
 	last, logs := backup(third)

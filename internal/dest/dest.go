@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"iter"
 	"regexp"
 	"time"
 )
@@ -191,6 +192,36 @@ type PageLister interface {
 	// one request, and the Cloud Storage library asks again only past a page that came back empty
 	// with a continuation, which is a client loop this code cannot stop.
 	ListPage(ctx context.Context, prefix string, limit int) (objs []Object, more bool, err error)
+}
+
+// Version is one of the versions a store holds of an object.
+type Version struct {
+	ID   string
+	Size int64
+	// Written is when the store says this version was put there, by the store's clock. Zero when it
+	// did not say.
+	Written time.Time
+	// Hides says that this version holds no bytes: a delete left it on top, and a read of the key
+	// then finds nothing (S3's delete marker). The versions under it are still there.
+	Hides bool
+}
+
+// VersionReader is an optional interface for Destinations whose store can keep the versions of an
+// object that something else was put on top of later.
+//
+// gitdr writes a key once, and that binds gitdr alone. Whoever else can write to the bucket can put
+// another version on top of an object. An object lock holds the version it was put on, and Get reads
+// the newest, so this is how a read gets to the one underneath. It reads, like everything here but
+// PutImmutable, and it is no second way to write.
+type VersionReader interface {
+	// Versions lists the versions the store holds of the object at key, and of no other object,
+	// newest first: the first is the one Get reads. An error is the last thing it gives. When the
+	// store refused, the error names the permission that listing takes.
+	Versions(ctx context.Context, key string) iter.Seq2[Version, error]
+
+	// GetVersion opens one version of the object at key for reading. The caller closes the returned
+	// reader. When the store refused, the error names the permission that reading takes.
+	GetVersion(ctx context.Context, key, id string) (io.ReadCloser, error)
 }
 
 // RetentionObservation is what a store said about one object's retention, after it was written.

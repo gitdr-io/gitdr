@@ -219,6 +219,9 @@ func printDrill(out drillOutput) {
 	if n := earlierCopies(r.Repos); n > 0 {
 		fmt.Printf("note: for %d of them the copy is one an earlier run made, checked against that run's own manifest\n", n)
 	}
+	if s := pipeline.SayWrittenOver(r.WrittenOver); s != "" {
+		fmt.Println("note:", s)
+	}
 	if s := r.SourceLacked(); s != "" {
 		fmt.Println("note:", s)
 	}

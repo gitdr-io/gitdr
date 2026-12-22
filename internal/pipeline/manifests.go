@@ -203,11 +203,27 @@ func mib(n int64) string {
 // an old manifest and its .sig under a later name verifies, and whatever picked the newest name
 // picked the old run. Every manifest gitdr has written is named for its finishedAt, so one named
 // for anything else is a copy.
-func loadManifest(ctx context.Context, d dest.Destination, pub ed25519.PublicKey, key string) (*Manifest, error) {
+//
+// When what is stored at key fails any of that, u looks for the manifest that passes it underneath
+// (writtenover.go).
+func loadManifest(ctx context.Context, d dest.Destination, pub ed25519.PublicKey, key string, u *underneath) (*Manifest, error) {
 	raw, err := readManifestBytes(ctx, d, pub, key)
-	if err != nil {
-		return nil, err
+	var m *Manifest
+	if err == nil {
+		m, err = manifestIn(raw, key)
 	}
+	if err == nil {
+		return m, nil
+	}
+	raw, why := u.manifest(ctx, d, pub, key)
+	if raw == nil {
+		return nil, besides(err, why)
+	}
+	return manifestIn(raw, key)
+}
+
+// manifestIn is the run-manifest in raw, which was read at key.
+func manifestIn(raw []byte, key string) (*Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("parse manifest %s: %w", key, err)
@@ -280,6 +296,11 @@ func readManifestEntries(ctx context.Context, d dest.Destination, pub ed25519.Pu
 	if err != nil {
 		return manifestHead{}, err
 	}
+	return manifestEntriesIn(raw, key, each)
+}
+
+// manifestEntriesIn is readManifestEntries of a manifest that was read at key.
+func manifestEntriesIn(raw []byte, key string, each func(RepoEntry)) (manifestHead, error) {
 	head, err := decodeManifestStream(raw, each)
 	if err != nil {
 		return manifestHead{}, fmt.Errorf("parse manifest %s: %w", key, err)

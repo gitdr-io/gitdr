@@ -22,10 +22,14 @@ import (
 // slowBucket is an S3 endpoint that answers GetObject, path-style, from a map of objects, and takes
 // latency to answer each artifact. It counts the artifact reads it is answering at once and keeps the
 // most it saw. The manifest and its signature are answered at once.
+//
+// It answers ListObjectVersions, as every S3 with versions does: under is what an object that was
+// written over held before.
 type slowBucket struct {
 	*httptest.Server
 	latency time.Duration
 	objects map[string][]byte
+	under   map[string][]byte
 
 	mu         sync.Mutex
 	open, peak int
@@ -40,8 +44,16 @@ func newSlowBucket(t *testing.T, latency time.Duration, objects map[string][]byt
 }
 
 func (b *slowBucket) serve(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if q.Has("versions") {
+		b.listVersions(w, q.Get("prefix"))
+		return
+	}
 	key, inBucket := strings.CutPrefix(r.URL.Path, "/b/")
 	body, ok := b.objects[key]
+	if q.Get("versionId") == "first" {
+		body, ok = b.under[key]
+	}
 	if r.Method != http.MethodGet || !inBucket || !ok {
 		w.Header().Set("Content-Type", "application/xml")
 		w.WriteHeader(http.StatusNotFound)
@@ -61,6 +73,23 @@ func (b *slowBucket) serve(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(b.latency)
 	}
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
+}
+
+// listVersions answers with what the bucket has of the object at key: the newest, and the one under it.
+func (b *slowBucket) listVersions(w http.ResponseWriter, key string) {
+	var entries strings.Builder
+	add := func(body []byte, id, at string, latest bool) {
+		fmt.Fprintf(&entries, "<Version><Key>%s</Key><VersionId>%s</VersionId><IsLatest>%v</IsLatest><LastModified>%s</LastModified><Size>%d</Size></Version>",
+			key, id, latest, at, len(body))
+	}
+	if body, ok := b.objects[key]; ok {
+		add(body, "newest", "2026-06-20T03:04:05.000Z", true)
+	}
+	if body, ok := b.under[key]; ok {
+		add(body, "first", "2026-06-13T12:00:00.000Z", false)
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	_, _ = fmt.Fprintf(w, "<ListVersionsResult><Name>b</Name><IsTruncated>false</IsTruncated>%s</ListVersionsResult>", &entries)
 }
 
 // mostOpen is the most artifact reads the bucket answered at once.

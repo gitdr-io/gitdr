@@ -12,7 +12,8 @@ You need:
   writes to the destination.
 - A config file pointing at that destination (`--config`), same as for backup.
 - For `verify`, and for `restore --manifest`, the manifest public key
-  (`manifest.publicKeyPath` in config).
+  (`manifest.publicKeyPath` in config). Set it for every restore: it is also what finds a copy that
+  somebody wrote over.
 - If backups were encrypted, the encryption key in `GITDR_ENCRYPTION_KEY`. `verify`
   doesn't need it, checksums cover the stored ciphertext.
 
@@ -184,6 +185,40 @@ git lfs push --object-id https://github.com/acme/api.git <oid>
 
 *After v0.1.27. Up to then such a repository failed.*
 
+### If somebody wrote over the copy
+
+A key that can write to a bucket with versions can put something on top of a backup, or a delete
+marker. The object lock keeps what gitdr stored underneath. On S3 and S3-compatible storage nothing
+changes in the commands above: with `manifest.publicKeyPath` set, the restore reads the version the
+signed manifest records and ends with a note that says what was written over and when. `verify` fails
+and names each version:
+
+```
+FAIL github.com/acme/api/2026-06-01/api.bundle: written over at 2026-06-20T03:04:05Z. What gitdr stored is still there, as version "..."
+```
+
+Find out whose key did it and revoke that key. When the manifest itself was deleted a listing no
+longer shows it, so pass its key with `--manifest`. `aws s3api list-object-versions` shows the keys
+that a delete marker hides.
+
+If the restore says it was refused a version, the key it reads with needs `s3:ListBucketVersions` and
+`s3:GetObjectVersion`, or `listFiles` and `readFiles` on Backblaze B2.
+
+Google Cloud Storage and Azure refuse such a write under a retention policy, unless the bucket has
+Object Versioning or the container has version-level immutability. gitdr does not look underneath
+there. Put the older version back on top, and `gitdr verify` says whether it is the right one:
+
+```sh
+gcloud storage ls --all-versions gs://my-worm-bucket/github.com/acme/api/2026-06-01/
+gcloud storage cp "gs://my-worm-bucket/github.com/acme/api/2026-06-01/api.bundle#1360887759327000" \
+  gs://my-worm-bucket/github.com/acme/api/2026-06-01/api.bundle
+```
+
+On Azure, [copy the version over the blob](https://learn.microsoft.com/azure/storage/blobs/versions-manage-dotnet#copy-a-previous-blob-version-over-the-base-blob),
+and the copy becomes the current one.
+
+*After v0.1.27. Up to then a restore of such a copy failed.*
+
 ## 5. Re-home to a new VCS
 
 Point the restored repo at a fresh remote and push everything:
@@ -231,7 +266,8 @@ manifest of the run that made it, which a drill report of this run names as the 
 
 | Symptom | Cause / fix |
 |---|---|
-| `verify` reports a checksum failure | Object was altered or truncated at rest. Restore from an earlier good run, then investigate the bucket. |
+| `verify` reports a checksum failure | Object was altered or truncated at rest, and no version of it is the one gitdr stored. Restore from an earlier good run, then investigate the bucket. |
+| `verify` says `written over` or `deleted`, and that what gitdr stored is still there | Somebody else wrote to the bucket. The copy still restores, see "If somebody wrote over the copy". |
 | `restore` fails decrypting | Wrong or missing `GITDR_ENCRYPTION_KEY`. It must be the KEK used at backup time. |
 | `git bundle verify` fails | Bundle is corrupt. Restore the same repo from a different run or date. |
 | Access denied listing or getting | Restore credential lacks read on the bucket or prefix. |
