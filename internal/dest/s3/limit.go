@@ -15,8 +15,8 @@ import (
 //
 // It is for a caller that reads only a store's short answers and must not be held by a long one:
 // `gitdr doctor`, pointed at an endpoint it has no reason to trust yet. Backup never calls it, since
-// a GetObject body is a whole bundle. Uncapped, the SDK reads all of an answer: an error body is
-// copied into memory whole, and every body is drained to its end before it is closed.
+// a GetObject body is a whole bundle. Without it an object is read to its end, whatever its length, and
+// any other answer as far as New's own bounds let it run (bounds.go).
 //
 // The client is rebuilt from its own options, so everything else about it, the endpoint, the
 // credentials, the retries and the transport's timeouts, stays as New made it.

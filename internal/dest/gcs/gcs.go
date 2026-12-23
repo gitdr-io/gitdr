@@ -33,6 +33,7 @@ type Backend struct {
 	name     string
 	endpoint string // Options.Endpoint, for LimitResponses to make the client again
 	logger   *slog.Logger
+	listing  dest.ListingBounds // 0, gitdr's own, except in a test
 }
 
 var _ dest.Destination = (*Backend)(nil)
@@ -255,9 +256,10 @@ func (e *exactReader) Read(p []byte) (int, error) {
 	return k, err
 }
 
-// List returns objects under prefix (read-only).
+// List returns objects under prefix (read-only). A listing past dest.Listing's bounds is an error, and
+// never the part of it that was read.
 func (b *Backend) List(ctx context.Context, prefix string) ([]dest.Object, error) {
-	var out []dest.Object
+	found := dest.Listing{Most: b.listing}
 	it := b.bucket.Objects(ctx, &storage.Query{Prefix: prefix})
 	for {
 		attrs, err := it.Next()
@@ -271,9 +273,11 @@ func (b *Backend) List(ctx context.Context, prefix string) ([]dest.Object, error
 		if written.IsZero() {
 			written = attrs.Updated
 		}
-		out = append(out, dest.Object{Key: attrs.Name, Size: attrs.Size, LastModified: written})
+		if err := found.Add(dest.Object{Key: attrs.Name, Size: attrs.Size, LastModified: written}); err != nil {
+			return nil, fmt.Errorf("gcs: list %q: %w", prefix, err)
+		}
 	}
-	return out, nil
+	return found.Objects, nil
 }
 
 // ListPage lists at most limit objects under prefix from the first page of a listing (read-only),

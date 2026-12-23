@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -78,6 +79,30 @@ func TestGCSBackend(t *testing.T) {
 	}
 	if st.Verdict.Immutable() {
 		t.Error("emulator should not report a locked retention policy")
+	}
+}
+
+// A listing longer than any real bucket's ends in an error, and not in the part of it that was read.
+func TestGCSListingWithoutEndIsRefused(t *testing.T) {
+	var asked atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		n := asked.Add(1)
+		if n > 20 {
+			_, _ = io.WriteString(w, `{}`) // so that a List that follows it ends
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"nextPageToken":"%d","items":[{"name":"a","bucket":"b"},{"name":"b","bucket":"b"}]}`, n)
+	}))
+	defer srv.Close()
+	b, err := New(context.Background(), Options{Bucket: "b", Endpoint: srv.URL + "/storage/v1/"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.listing.Objects = 5
+	objs, err := b.List(context.Background(), "github.com/")
+	if err == nil || objs != nil || !strings.Contains(err.Error(), "5 objects") || asked.Load() != 3 {
+		t.Errorf("List gave %d objects and %v after %d pages, want an error on the third that names 5", len(objs), err, asked.Load())
 	}
 }
 

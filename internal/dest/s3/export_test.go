@@ -5,6 +5,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+
+	"gitdr.io/gitdr/internal/dest"
 )
 
 // ConditionalWrites puts b on the path it takes against AWS itself, If-None-Match on every
@@ -26,3 +28,6 @@ func PartPlan(size, smallest int64) (partSize int64, count int) {
 	p := planParts(size, smallest)
 	return p.partSize, p.count
 }
+
+// ListAtMost puts b's bounds on a listing where a test reaches them in a few pages.
+func ListAtMost(b *Backend, most dest.ListingBounds) { b.listing = most }

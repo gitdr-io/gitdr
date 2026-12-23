@@ -71,6 +71,8 @@ type Backend struct {
 	// maxBlocks is how many blocks a blob may be committed in. Zero is Azure's own limit,
 	// blockblob.MaxBlocks; tests lower it, so a blob that needs larger blocks fits in megabytes.
 	maxBlocks int
+
+	listing dest.ListingBounds // 0, gitdr's own, except in a test
 }
 
 // accountName is Azure's rule for a storage account name: 3 to 24 lowercase letters and digits.
@@ -528,16 +530,26 @@ func (e *exactReader) Read(p []byte) (int, error) {
 	return k, err
 }
 
-// List returns blobs under prefix (read-only).
+// List returns blobs under prefix (read-only). A listing past dest.Listing's bounds is an error, and
+// never the part of it that was read.
 func (b *Backend) List(ctx context.Context, prefix string) ([]dest.Object, error) {
-	var out []dest.Object
+	found := dest.Listing{Most: b.listing}
 	pager := b.client.NewListBlobsFlatPager(b.container, &azblob.ListBlobsFlatOptions{Prefix: &prefix})
 	for pager.More() {
+		if err := found.NextPage(); err != nil {
+			return nil, fmt.Errorf("azure: list %q: %w", prefix, err)
+		}
 		page, err := pager.NextPage(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("azure: list %q: %w", prefix, err)
 		}
+		if page.Segment == nil {
+			return nil, fmt.Errorf("azure: list %q: the answer holds no list of blobs", prefix)
+		}
 		for _, item := range page.Segment.BlobItems {
+			if item == nil || item.Name == nil {
+				return nil, fmt.Errorf("azure: list %q: the answer holds a blob without a name", prefix)
+			}
 			o := dest.Object{Key: *item.Name}
 			if p := item.Properties; p != nil {
 				if p.ContentLength != nil {
@@ -550,10 +562,12 @@ func (b *Backend) List(ctx context.Context, prefix string) ([]dest.Object, error
 					o.LastModified = *p.LastModified
 				}
 			}
-			out = append(out, o)
+			if err := found.Add(o); err != nil {
+				return nil, fmt.Errorf("azure: list %q: %w", prefix, err)
+			}
 		}
 	}
-	return out, nil
+	return found.Objects, nil
 }
 
 // ListPage lists at most limit blobs under prefix with one List Blobs request (read-only), and

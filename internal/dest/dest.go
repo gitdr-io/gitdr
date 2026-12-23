@@ -172,7 +172,8 @@ type Destination interface {
 	// streamed to storage.
 	PutImmutable(ctx context.Context, key string, r io.Reader, size int64, ret Retention) (PutResult, error)
 
-	// List returns objects under prefix. Read-only; used by restore/verify.
+	// List returns objects under prefix. Read-only; used by restore/verify. A listing longer than any
+	// real bucket's is an error (Listing), and never the part of it that was read.
 	List(ctx context.Context, prefix string) ([]Object, error)
 
 	// Get opens an object for reading. Read-only; used by restore/verify. The caller

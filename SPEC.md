@@ -397,6 +397,27 @@ run leaves behind is ended by the bucket's lifecycle rule, which `docs/QUICKSTAR
 move the threshold and the smallest part, so a test can write in parts without writing gigabytes.
 *Changed in v0.1.21.*
 
+A storage that goes silent does not hold a run for good. A call fails when its answer has not begun
+two minutes after the request was sent, or stands still for two, and the SDK sends a call up to three
+times. Where the storage has a large object to put away before it can answer, completing an upload
+or a single PUT larger than a part, it has fifteen minutes. An object being read may stand still for
+five. A single PUT, its retries included, ends after five minutes and the time its bytes take at 64
+KiB a second. An answer that is slow and keeps moving is never cut. Each call is given up on by
+itself, so a run over many repositories can still take hours against such a storage, and what bounds
+that is its deadline (§6). *Added 2026-12-23: up to v0.1.27 a storage that never answered held the
+run until something stopped it.*
+
+Nor does it lead a run elsewhere or flood it. With `destination.s3.endpoint` set no redirect is
+followed, and the error names the host the storage pointed to, and nothing more of that address. What
+a storage says in an error is cut to 1,000 bytes and marked, wherever gitdr passes it on. gitdr reads
+at most 1 MiB of an error, and 8 MiB of any other answer that is not an object. A listing ends in an
+error at 2,000,000 objects or 128 MiB of keys, on Google and Azure as well, which is over twenty times
+what a run an hour leaves in one folder in five years. On S3 and Azure it also ends after 5,000 pages,
+and on S3 when the storage says that there is more and hands back the token it was just sent, or none.
+The versions of one object are read to their last, however many there are, because the last is the one
+gitdr stored. *Added 2026-12-23: up to v0.1.27 a 307 was followed to any host, and neither a listing
+nor an error had an end.*
+
 ## 5. Object storage authentication
 
 Use each cloud SDK's default credential provider chain. One code path resolves static keys

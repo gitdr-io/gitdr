@@ -41,6 +41,9 @@ type Options struct {
 	// a test can write in parts without writing gigabytes.
 	MultipartThreshold int64
 	PartSize           int64
+	// Timeouts are how long a storage may keep gitdr waiting (bounds.go). They are here so a test
+	// does not wait for minutes.
+	Timeouts Timeouts
 }
 
 // Backend is a create-only S3 Destination.
@@ -58,6 +61,10 @@ type Backend struct {
 	// composite is set once the store has refused a full-object CRC32 for an upload in parts.
 	// Every later upload asks for a composite one instead.
 	composite atomic.Bool
+
+	// The bounds a call takes for itself. The others are on client (bounds.go).
+	putWait time.Duration
+	listing dest.ListingBounds // 0, gitdr's own, except in a test
 }
 
 var _ dest.Destination = (*Backend)(nil)
@@ -98,11 +105,15 @@ func New(ctx context.Context, opts Options, logger *slog.Logger) (*Backend, erro
 	}
 	cfg.APIOptions = nil
 	cfg.Credentials = markedCredentials{cfg.Credentials}
+	waits := opts.Timeouts.orOwn()
 	client := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
 		if opts.Endpoint != "" {
 			o.BaseEndpoint = aws.String(opts.Endpoint)
+			o.APIOptions = append(o.APIOptions, namesRedirect)
 		}
 		o.UsePathStyle = opts.UsePathStyle
+		o.HTTPClient = bounded(o.HTTPClient, opts.Endpoint != "", partSize, waits)
+		o.APIOptions = append(o.APIOptions, shortErrors) // after the other, whose text it cuts too
 	})
 	return &Backend{
 		client:             client,
@@ -111,6 +122,7 @@ func New(ctx context.Context, opts Options, logger *slog.Logger) (*Backend, erro
 		conditionalWrite:   opts.Endpoint == "", // If-None-Match on AWS; HeadObject pre-check elsewhere
 		multipartThreshold: threshold,
 		partSize:           partSize,
+		putWait:            waits.Put,
 	}, nil
 }
 
@@ -299,7 +311,7 @@ func (b *Backend) PutImmutable(ctx context.Context, key string, r io.Reader, siz
 		in.ChecksumCRC32 = aws.String(crc)
 	}
 
-	out, err := b.client.PutObject(ctx, in)
+	out, err := b.putOnce(ctx, in, size)
 	if err != nil {
 		// The SDK sends a write again when it lost the answer to the first one, and the first may
 		// have landed. On AWS the second meets If-None-Match and is refused, 412, for the object
@@ -319,6 +331,15 @@ func (b *Backend) PutImmutable(ctx context.Context, key string, r io.Reader, siz
 		return dest.PutResult{}, fmt.Errorf("s3: put %q: %w", key, err)
 	}
 	return putResult(key, size, ret, out.ETag, out.VersionId), nil
+}
+
+// putOnce sends size bytes as one PUT, inside a deadline of its own, as each part of an upload has.
+// Its caller goes on with ctx, so asking what is at the key after a PUT that ran out of time is not cut
+// short with it.
+func (b *Backend) putOnce(ctx context.Context, in *awss3.PutObjectInput, size int64) (*awss3.PutObjectOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.putWait+time.Duration(size/slowestLine)*time.Second)
+	defer cancel()
+	return b.client.PutObject(ctx, in)
 }
 
 func putResult(key string, size int64, ret dest.Retention, etag, versionID *string) dest.PutResult {
@@ -443,23 +464,41 @@ func notFound(err error) bool {
 	return false
 }
 
-// List returns objects under prefix (read-only).
+// List returns objects under prefix (read-only). A listing without an end is an error, and so is one
+// that says there is more and not where: what List returns is never a part of what there is.
 func (b *Backend) List(ctx context.Context, prefix string) ([]dest.Object, error) {
-	var objs []dest.Object
+	found := dest.Listing{Most: b.listing}
 	p := awss3.NewListObjectsV2Paginator(b.client, &awss3.ListObjectsV2Input{
 		Bucket: aws.String(b.bucket),
 		Prefix: aws.String(prefix),
 	})
+	sent := "" // the continuation token the page was asked for with
 	for p.HasMorePages() {
+		if err := found.NextPage(); err != nil {
+			return nil, fmt.Errorf("s3: list %q: %w", prefix, err)
+		}
 		page, err := p.NextPage(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("s3: list %q: %w", prefix, err)
 		}
 		for _, o := range page.Contents {
-			objs = append(objs, dest.Object{Key: aws.ToString(o.Key), Size: aws.ToInt64(o.Size), LastModified: aws.ToTime(o.LastModified)})
+			if err := found.Add(dest.Object{Key: aws.ToString(o.Key), Size: aws.ToInt64(o.Size), LastModified: aws.ToTime(o.LastModified)}); err != nil {
+				return nil, fmt.Errorf("s3: list %q: %w", prefix, err)
+			}
 		}
+		if !aws.ToBool(page.IsTruncated) {
+			continue
+		}
+		next := aws.ToString(page.NextContinuationToken)
+		if next == "" { // where the SDK would call the listing done
+			return nil, fmt.Errorf("s3: list %q: %w", prefix, found.Refuse("the storage says that there are more, and not from where"))
+		}
+		if next == sent {
+			return nil, fmt.Errorf("s3: list %q: %w", prefix, found.Refuse("the storage says that there are more, and hands back the token it was just sent"))
+		}
+		sent = next
 	}
-	return objs, nil
+	return found.Objects, nil
 }
 
 // ListPage lists at most limit objects under prefix with one ListObjectsV2 request (read-only),

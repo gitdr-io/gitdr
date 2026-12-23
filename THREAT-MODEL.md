@@ -124,6 +124,8 @@ Ratings: L/M/H Likelihood times Impact. "Residual" is what remains after the mit
 | S | Impersonated store endpoint | SDK TLS, provider default credential chain | L×M / low |
 | T | Writes land on a non-immutable destination | gitdr verifies immutability and warns loudly, `--require-worm` fails closed for a hard guarantee. WORM is the operator's responsibility | M×H / med |
 | R | Ambiguity over what was written | Signed run-manifest records every artifact, key, size, checksum | n/a / low |
+| I | What answers at an S3 endpoint sends gitdr to another address, an internal one or one in plain http | With an endpoint set no redirect is followed (`SPEC.md` §4) | L×M / low |
+| D | What answers at an S3 endpoint goes silent, or never ends a listing or an error, and holds the run or floods its memory, log and manifest | An answer that does not begin or stops half way fails its call, a listing and an error are read up to a bound, and what a storage says is cut to 1,000 bytes (`SPEC.md` §4). An answer that is slow and keeps moving is not cut, so a run against a storage you do not trust needs `--deadline` | M×M / low with a deadline, med without |
 | I | Data readable by the storage provider | Bucket SSE plus optional client-side envelope encryption | M×M / med |
 | E | Credential able to delete or overwrite | No delete or overwrite method exists in the code, create-only `IfNoneMatch`, least-privilege cred | L×H / low |
 

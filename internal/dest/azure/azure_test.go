@@ -19,9 +19,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -505,6 +508,61 @@ func TestAzuriteCreateOnlyInBlocks(t *testing.T) {
 	}
 	if !bytes.Equal(got, first) {
 		t.Fatalf("stored bytes changed after a refused overwrite: %d bytes, and the original is %d", len(got), len(first))
+	}
+}
+
+// A listing longer than any real container's ends in an error, and not in the part of it that was read.
+func TestAzureListingWithoutEndIsRefused(t *testing.T) {
+	for _, tc := range []struct{ name, blobs, says string }{
+		{"by its blobs", `<Blob><Name>a</Name></Blob><Blob><Name>b</Name></Blob>`, "5 objects"},
+		{"by its pages, when they are empty", ``, "3 pages"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				n, next := asked.Add(1), ""
+				if n <= 20 { // so that a List that follows it ends
+					next = fmt.Sprint(n)
+				}
+				_, _ = fmt.Fprintf(w, `<EnumerationResults><Blobs>%s</Blobs><NextMarker>%s</NextMarker></EnumerationResults>`, tc.blobs, next)
+			}))
+			defer srv.Close()
+			b, err := New(context.Background(), Options{Container: "c", ConnectionString: fmt.Sprintf(devConnectionString, srv.URL)}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.listing = dest.ListingBounds{Objects: 5, Pages: 3}
+			objs, err := b.List(context.Background(), "github.com/")
+			if err == nil || objs != nil || !strings.Contains(err.Error(), tc.says) || asked.Load() != 3 {
+				t.Errorf("List gave %d objects and %v after %d pages, want an error after the third that says %s", len(objs), err, asked.Load(), tc.says)
+			}
+		})
+	}
+}
+
+// An answer that is not Azure's is an error, and used to be a panic. An empty container's is none.
+func TestAzureListingOfNoListIsRefused(t *testing.T) {
+	for _, tc := range []struct{ name, answer, says string }{
+		{"an empty container", `<EnumerationResults><Blobs /><NextMarker /></EnumerationResults>`, ""},
+		{"no list", `<EnumerationResults></EnumerationResults>`, "no list of blobs"},
+		{"a blob without a name", `<EnumerationResults><Blobs><Blob></Blob></Blobs></EnumerationResults>`, "a blob without a name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, tc.answer)
+			}))
+			defer srv.Close()
+			b, err := New(context.Background(), Options{Container: "c", ConnectionString: fmt.Sprintf(devConnectionString, srv.URL)}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			objs, err := b.List(context.Background(), "github.com/")
+			if len(objs) != 0 || (err == nil) != (tc.says == "") || (err != nil && !strings.Contains(err.Error(), tc.says)) {
+				t.Errorf("List gave %d objects and %v, want none and %q", len(objs), err, tc.says)
+			}
+		})
 	}
 }
 
