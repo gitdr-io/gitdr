@@ -722,7 +722,8 @@ func (r *backupRun) resumed(ctx context.Context, repo source.Repo) (RepoEntry, b
 		return failedEntry(slug, fmt.Errorf("a copy for %s exists, and finding the manifest that records it failed: %w", r.date, err)), true
 	}
 	if found == nil {
-		detail := fmt.Sprintf("no manifest records %s as a copy", strings.Join(baseNames(under), ", "))
+		// A copy is four objects. A folder can hold any number that somebody else put there.
+		detail := fmt.Sprintf("no manifest records %s as a copy", strings.Join(firstN(baseNames(under), 4), ", "))
 		if rep.named != nil {
 			detail = fmt.Sprintf("%s records it as %s", rep.namedIn, rep.named.Status)
 		}

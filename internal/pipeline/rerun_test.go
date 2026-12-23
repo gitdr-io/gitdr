@@ -3,6 +3,7 @@ package pipeline_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -243,6 +244,30 @@ func TestASameDayRerunFailsAnIncompleteCopyByName(t *testing.T) {
 				t.Fatalf("the next day's run did not copy the repository: %v", err)
 			}
 		})
+	}
+}
+
+// Whatever fills a date's folder, the error that fails the repository names four of it. It used to name
+// every object there, in the log and in the manifest.
+func TestAFolderFullOfObjectsIsNotAllNamed(t *testing.T) {
+	t.Chdir(t.TempDir())
+	md := newMemDest(true)
+	at := time.Date(2026, 6, 13, 9, 0, 0, 0, time.UTC)
+	for i := range 5000 {
+		key := fmt.Sprintf("github.com/octo/hello/2026-06-13/planted-%04d", i)
+		md.objs[key], md.modified[key] = []byte("x"), at
+	}
+	md.storeAt(at)
+	res, err := pipeline.Backup(context.Background(), pipeline.BackupDeps{
+		Config: testConfig(), Source: &fixtureSource{repos: slugRepos("github.com", initFixtureRepo(t), "octo/hello")},
+		Dest: md, Git: gitexec.New(nil), SigningKey: testSigner(t), ToolVersion: "test", Now: func() time.Time { return at },
+	})
+	if err == nil || res == nil || res.Manifest == nil {
+		t.Fatalf("the run gave %v, want it to fail and to write its manifest", err)
+	}
+	const want = "no manifest records planted-0000, planted-0001, planted-0002, planted-0003, and 4996 more as a copy"
+	if got := res.Manifest.Repos[0].Error; !strings.Contains(got, want) || len(got) > 400 {
+		t.Errorf("the repository failed with %d bytes: %.600q, want %q", len(got), got, want)
 	}
 }
 
