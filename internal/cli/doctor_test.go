@@ -950,16 +950,19 @@ func TestDoctorTakesNoPageForAnAnswer(t *testing.T) {
 // is under the 60 a caller might give it.
 func TestDoctorStopsAtItsOwnDeadline(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		at    string
-		check func(*testing.T, doctorReport)
+		name string
+		at   string
+		// deadline leaves room for what has to be answered before the question that hangs. With every
+		// check, that is git's start, which can take a second by itself on a busy machine.
+		deadline time.Duration
+		check    func(*testing.T, doctorReport)
 	}{
-		{"the lock question never answered", "lock", func(t *testing.T, rep doctorReport) {
+		{"the lock question never answered", "lock", time.Second, func(t *testing.T, rep doctorReport) {
 			if w := rep.check(t, "worm"); w.Verdict != nil || text(w.Code) != "timeout" {
 				t.Errorf("worm = verdict %s, code %s; want null, timeout", text(w.Verdict), text(w.Code))
 			}
 		}},
-		{"a retention never answered", "retention", func(t *testing.T, rep doctorReport) {
+		{"a retention never answered", "retention", 5 * time.Second, func(t *testing.T, rep doctorReport) {
 			if text(rep.check(t, "worm").Verdict) != "immutable" {
 				t.Error("the lock question, answered in time, lost its verdict")
 			}
@@ -988,10 +991,10 @@ func TestDoctorStopsAtItsOwnDeadline(t *testing.T) {
 				}
 
 				start := time.Now()
-				args := append(slices.Clone(scope.args), "-config", bucketConfig(t, store.URL, ""), "-output", "json", "-timeout", "1s")
+				args := append(slices.Clone(scope.args), "-config", bucketConfig(t, store.URL, ""), "-output", "json", "-timeout", tc.deadline.String())
 				code, out, stderr := runDoctorCLI(context.Background(), t, args...)
-				if took := time.Since(start); took > 15*time.Second {
-					t.Errorf("doctor took %s with a 1s deadline", took)
+				if took := time.Since(start); took > tc.deadline+15*time.Second {
+					t.Errorf("doctor took %s with a deadline of %s", took, tc.deadline)
 				}
 				if destOnly(scope.args) && code != 0 {
 					t.Errorf("exit %d, want 0: running out of time is not a failure unless worm.require is set\n%s", code, stderr)
