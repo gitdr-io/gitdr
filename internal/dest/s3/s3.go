@@ -170,8 +170,9 @@ func (b *Backend) VerifyWorm(ctx context.Context) (dest.WormStatus, error) {
 
 	cfg := out.ObjectLockConfiguration
 	enabled := cfg != nil && cfg.ObjectLockEnabled == s3types.ObjectLockEnabledEnabled
-	// Object Lock can only be enabled at bucket creation and cannot be turned off, so
-	// "enabled" means any retention we apply per object is durably enforced.
+	// A bucket can be given Object Lock at any time, and it cannot be turned off again. So
+	// "enabled" means any retention we apply per object is durably enforced, and nothing about
+	// what was stored before it was on.
 	st := dest.WormStatus{Verdict: dest.VerdictImmutable, Details: "Object Lock enabled"}
 	if !enabled {
 		st.Verdict = dest.VerdictNotImmutable

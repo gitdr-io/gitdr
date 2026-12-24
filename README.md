@@ -52,7 +52,7 @@ gitdr writes to any S3-compatible or major-cloud object storage. Immutability (W
 | Oracle Cloud (OCI) | Native / S3-compat | ✅ | Retention Rules |
 | IBM Cloud Object Storage | Native / S3-compat | ✅ | Immutable Object Storage |
 | Alibaba Cloud OSS | Native / S3-compat | ✅ | Retention / WORM |
-| Backblaze B2 | S3-compatible | ✅ | Enable at bucket creation |
+| Backblaze B2 | S3-compatible | ✅ | On a new or existing bucket |
 | Wasabi | S3-compatible | ✅ | compliance mode, Cohasset-assessed |
 | MinIO | S3-compatible | ✅ | Self-hosted |
 | Ceph (RGW) | S3-compatible | ✅ | Self-hosted |

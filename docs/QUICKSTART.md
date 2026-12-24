@@ -23,7 +23,7 @@ gitdr strongly recommends an immutable destination. It warns if the bucket isn't
 and `--require-worm` makes it fail closed. Immutability is the whole point of a
 ransomware-resistant backup, so set one up. Pick your provider.
 
-**AWS S3**, Object Lock (only settable at creation):
+**AWS S3**, Object Lock on a new bucket:
 ```sh
 aws s3api create-bucket --bucket my-worm-bucket --region us-east-1 \
   --object-lock-enabled-for-bucket
@@ -31,6 +31,18 @@ aws s3api put-object-lock-configuration --bucket my-worm-bucket \
   --object-lock-configuration \
   '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"COMPLIANCE","Days":30}}}'
 ```
+
+A bucket you already have can be given a lock too. On AWS turn versioning on first, then run the
+second command above:
+```sh
+aws s3api put-bucket-versioning --bucket my-worm-bucket \
+  --versioning-configuration Status=Enabled
+```
+On Backblaze B2 it is a setting of the bucket
+([Backblaze docs](https://www.backblaze.com/docs/cloud-storage-object-lock)). On either the lock
+cannot be turned off again. Only copies made after that are locked, and a repository that has not
+changed is not copied again for up to 30 days. To have a locked copy of one sooner, name it in the
+next day's run: `gitdr backup --recopy acme/api`.
 
 **Google Cloud Storage**, locked retention policy (the lock is irreversible):
 ```sh
