@@ -599,7 +599,13 @@ Four checks run, and they are not the same check:
 - **SHA-256 against the signed manifest**, or without the public key against the `.sha256` sidecar,
   which is not signed. This is the integrity guarantee: any changed byte fails here. *Changed
   2026-12-22. Up to v0.1.27 a restore with the key read the sidecar as well, so a sidecar somebody
-  had written over stopped the restore of a bundle that was right.*
+  had written over stopped the restore of a bundle that was right.* The sidecar's line is made from
+  the bundle's own checksum, and an artifact that has no SHA-256 is neither stored nor recorded: its
+  repository fails, with nothing of the copy stored. *Changed after v0.1.28.* From v0.1.22 to v0.1.28
+  the sidecar was stored with no checksum in it for a repository with LFS objects whose bundle was
+  smaller than both its LFS archive and its metadata. The bundle and the signed manifest of such a copy
+  are right. A restore without the key refuses it and says why. One with the key does not need the
+  file, from v0.1.28 on.
 - **`git bundle verify`**, which reads the bundle's header — format, prerequisites, refs — and
   stops. It does not read the packfile body, so it is a structural check, not an integrity one.
   Git also refuses to run it outside a repository, so gitdr runs it from a scratch one.

@@ -274,6 +274,7 @@ manifest of the run that made it, which a drill report of this run names as the 
 |---|---|
 | `verify` reports a checksum failure | Object was altered or truncated at rest, and no version of it is the one gitdr stored. Restore from an earlier good run, then investigate the bucket. |
 | `verify` says `written over` or `deleted`, and that what gitdr stored is still there | Somebody else wrote to the bucket. The copy still restores, see "If somebody wrote over the copy". |
+| `restore` says the `.sha256` file holds no checksum | gitdr v0.1.22 to v0.1.28 wrote it so for some repositories with LFS objects, the ones whose bundle is smaller than both the `.lfs.tar` and the `.meta.json`. The bundle is not affected, and `verify` passes. Set `manifest.publicKeyPath` and restore with v0.1.28 or later, which checks the bundle against the signed manifest. |
 | `restore` fails decrypting | Wrong or missing `GITDR_ENCRYPTION_KEY`. It must be the KEK used at backup time. |
 | `git bundle verify` fails | Bundle is corrupt. Restore the same repo from a different run or date. |
 | Access denied listing or getting | Restore credential lacks read on the bucket or prefix. |

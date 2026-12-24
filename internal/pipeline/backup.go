@@ -937,7 +937,8 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 	}
 
 	var files []*stagedArtifact
-	var archived int64 // what the LFS archive takes
+	var bundle *stagedArtifact // the one among files, nil without refs
+	var archived int64         // what the LFS archive takes
 	// LFS objects, fetched while the source is being read and archived before anything is
 	// written. Nothing to fetch without refs: LFS objects are pointed at by commits.
 	if hasRefs && r.cfg.Backup.LFS && gitexec.LFSAvailable() {
@@ -983,7 +984,8 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 		if err := r.bundleHolds(ctx, bundlePath, copied); err != nil {
 			return fail(err)
 		}
-		files = append(files, &stagedArtifact{kind: "bundle", key: key(".bundle"), path: bundlePath})
+		bundle = &stagedArtifact{kind: "bundle", key: key(".bundle"), path: bundlePath}
+		files = append(files, bundle)
 	}
 	// The bundle holds everything the mirror did, and the scratch space is needed for what follows.
 	if err := os.RemoveAll(mirror); err != nil {
@@ -997,7 +999,24 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 			return fail(err)
 		}
 	}
-	staged := files
+	// The sha256 sidecar (sha256sum format) over the stored bundle object, and only for a bundle. Made
+	// from the bundle itself, before anything is put in order.
+	//
+	// From v0.1.22 to v0.1.28 it was made after the sort below, out of files, and what was sorted could
+	// be the same array: whether an append makes a new one is the compiler's choice, and Go 1.26.9 did
+	// not where there were LFS objects. A bundle smaller than the metadata and the LFS archive was then
+	// not in files any more, and the sidecar was stored with no checksum in it.
+	var sidecar *stagedArtifact
+	if bundle != nil {
+		line, err := sha256sumLine(bundle.sha, repo.Name+".bundle")
+		if err != nil {
+			return fail(err)
+		}
+		if sidecar, err = r.stageBytes("sha256", key(".sha256"), line); err != nil {
+			return fail(err)
+		}
+	}
+	staged := slices.Clone(files) // an array of its own, to add to and to sort
 	if metaErr == nil {
 		m, err := r.stageBytes("meta", key(".meta.json"), meta)
 		if err != nil {
@@ -1008,32 +1027,16 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 	// Largest first. The longest upload is the likeliest to fail, and it then fails with the least
 	// written beside it.
 	slices.SortStableFunc(staged, func(a, b *stagedArtifact) int { return cmp.Compare(b.size, a.size) })
-	// The sha256 sidecar (sha256sum format) over the stored bundle object, and only for a bundle.
-	if hasRefs {
-		var bundleSHA string
-		for _, a := range files {
-			if a.kind == "bundle" {
-				bundleSHA = a.sha
-			}
-		}
-		line := fmt.Sprintf("%s  %s\n", bundleSHA, repo.Name+".bundle")
-		s, err := r.stageBytes("sha256", key(".sha256"), []byte(line))
-		if err != nil {
-			return fail(err)
-		}
-		staged = append(staged, s)
+	if sidecar != nil {
+		staged = append(staged, sidecar)
 	}
 
 	// Every upload in that order, and the sidecar last.
-	for _, a := range staged {
-		res, err := r.putStaged(ctx, a, ret)
-		if err != nil {
-			entry.Artifacts = progress.written() // a failed entry still lists what it wrote
-			return fail(err)
-		}
-		progress.wrote(artifact(a.kind, res, a.sha))
+	err = r.store(ctx, staged, ret, progress)
+	entry.Artifacts = progress.written() // a failed entry still lists what it wrote
+	if err != nil {
+		return fail(err)
 	}
-	entry.Artifacts = progress.written()
 
 	// The code is stored, and the repository fails on the metadata it could not have.
 	if metaErr != nil {
@@ -1173,6 +1176,33 @@ func (r *backupRun) stageBytes(kind, key string, plain []byte) (*stagedArtifact,
 		stored = buf.Bytes()
 	}
 	return &stagedArtifact{kind: kind, key: key, data: stored, size: int64(len(stored)), sha: crypto.SHA256Bytes(stored)}, nil
+}
+
+// sha256sumLine is the line of a checksum file, as sha256sum writes and reads it.
+func sha256sumLine(sum, name string) ([]byte, error) {
+	if !crypto.IsSHA256(sum) {
+		return nil, fmt.Errorf("%s has no checksum to write down: %q is not a SHA-256", name, sum)
+	}
+	return fmt.Appendf(nil, "%s  %s\n", sum, name), nil
+}
+
+// store uploads staged in the order it is given and records each in progress as it lands. Nothing
+// else puts an artifact in a bucket or in a manifest, so one that has no SHA-256 to be recorded with
+// is refused here, before any of the copy is stored.
+func (r *backupRun) store(ctx context.Context, staged []*stagedArtifact, ret dest.Retention, progress *copyProgress) error {
+	for _, a := range staged {
+		if !crypto.IsSHA256(a.sha) {
+			return fmt.Errorf("%s has no checksum to record: %q is not a SHA-256, and nothing of this copy was stored", a.key, a.sha)
+		}
+	}
+	for _, a := range staged {
+		res, err := r.putStaged(ctx, a, ret)
+		if err != nil {
+			return err
+		}
+		progress.wrote(artifact(a.kind, res, a.sha))
+	}
+	return nil
 }
 
 // putStaged uploads one staged artifact, create-only.

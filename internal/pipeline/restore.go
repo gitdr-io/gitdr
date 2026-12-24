@@ -644,9 +644,12 @@ func readSHASidecar(ctx context.Context, d dest.Destination, key string, encKey 
 		}
 		b = buf.Bytes()
 	}
-	fields := strings.Fields(string(b))
-	if len(fields) == 0 {
-		return "", fmt.Errorf("empty checksum sidecar %q", key)
+	if fields := strings.Fields(string(b)); len(fields) > 0 && crypto.IsSHA256(fields[0]) {
+		return fields[0], nil
 	}
-	return fields[0], nil
+	bundle, by := strings.TrimSuffix(path.Base(key), ".sha256")+".bundle", ""
+	if string(b) == "  "+bundle+"\n" { // the line without its checksum; backupRepo says how
+		by = "gitdr v0.1.22 to v0.1.28 could write it so for a repository with LFS objects. "
+	}
+	return "", fmt.Errorf("%s holds no checksum, so without the public key nothing says whether %s is what was stored. %sSet manifest.publicKeyPath, and the bundle is checked against the signed manifest instead", key, bundle, by)
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"gitdr.io/gitdr/internal/ctxio"
 )
@@ -28,6 +29,11 @@ func SHA256Hex(r io.Reader) (string, int64, error) {
 func SHA256Bytes(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// IsSHA256 reports whether s is a SHA-256 written down: 64 hex digits, in either case.
+func IsSHA256(s string) bool {
+	return len(s) == 2*sha256.Size && strings.Trim(s, "0123456789abcdefABCDEF") == ""
 }
 
 // SHA256File hashes the file at path. Once ctx is done the read stops at its next chunk with ctx's
