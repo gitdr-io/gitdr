@@ -87,6 +87,16 @@ func TestATurnedOffSectionIsRecordedNotFailed(t *testing.T) {
 			refuse:  map[string]reply{"/repos/octo/hello": failure(http.StatusNotFound)},
 			wantErr: "get repo octo/hello",
 		},
+		{
+			name:    "issues answered with nothing at all",
+			refuse:  map[string]reply{"/issues": {status: http.StatusOK}},
+			wantErr: "github: issues: GitHub answered with no list",
+		},
+		{
+			name:    "the repository itself answered with nothing at all",
+			refuse:  map[string]reply{"/repos/octo/hello": {status: http.StatusOK}},
+			wantErr: "GitHub answered with no repository",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := newFakeClock()

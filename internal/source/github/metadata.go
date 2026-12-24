@@ -40,6 +40,11 @@ func (s *Source) FetchMetadata(ctx context.Context, r source.Repo) ([]byte, erro
 	if err != nil {
 		return nil, fmt.Errorf("github: get repo %s: %w", r.Slug(), err)
 	}
+	// To go-github a 200 with an empty body is no error, here and in collect. It is no answer either, and
+	// stored as one it would say that the repository holds nothing.
+	if repo.GetName() == "" {
+		return nil, fmt.Errorf("github: get repo %s: GitHub answered with no repository", r.Slug())
+	}
 	doc["repo"] = repo
 
 	// A section GitHub answers with 404 or 410 is a feature turned off for this repository. With
@@ -159,6 +164,9 @@ func collect[T any](ctx context.Context, s *Source, fetch func(ctx context.Conte
 			return err
 		}); err != nil {
 			return nil, err
+		}
+		if items == nil {
+			return nil, errors.New("GitHub answered with no list")
 		}
 		all = append(all, items...)
 		page = next
