@@ -63,10 +63,13 @@ container as `unknown`.
 
 gitdr never deletes, so its credential should not be able to. The lists below come from the
 storage calls the engine makes (`internal/dest/s3/s3.go`) for `backup`, `verify` and `drill`.
-**They are derived from the code and have not yet been tested against a live account.** Run
-`gitdr doctor`, then one `backup`, `verify` and `drill`, before you rely on them.
 
-**AWS S3**, for the job that runs `backup` (and `drill`, which stores a report):
+**AWS S3**, for the job that runs `backup` (and `drill`, which stores a report). This policy was
+tested on a live account on 2026-12-23, with v0.1.28 and a session that had it and nothing else.
+`doctor`, `backup`, `verify`, `drill` and an upload in parts with a lock all passed. AWS refused
+everything else that was tried: deleting a copy or one version of it, bypassing a governance lock,
+shortening a lock, changing the bucket's lock, versioning, lifecycle or policy, deleting the bucket,
+listing the account's buckets and touching another bucket.
 
 ```json
 {
@@ -75,13 +78,13 @@ storage calls the engine makes (`internal/dest/s3/s3.go`) for `backup`, `verify`
     {
       "Sid": "BucketLockAndListing",
       "Effect": "Allow",
-      "Action": ["s3:GetBucketObjectLockConfiguration", "s3:ListBucket"],
+      "Action": ["s3:GetBucketObjectLockConfiguration", "s3:ListBucket", "s3:ListBucketVersions"],
       "Resource": "arn:aws:s3:::my-worm-bucket"
     },
     {
       "Sid": "ReadObjects",
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:GetObjectRetention"],
+      "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectRetention"],
       "Resource": "arn:aws:s3:::my-worm-bucket/*"
     },
     {
@@ -98,7 +101,9 @@ storage calls the engine makes (`internal/dest/s3/s3.go`) for `backup`, `verify`
 |---|---|---|
 | `s3:GetBucketObjectLockConfiguration` | `GetObjectLockConfiguration` | the WORM check before every backup, and `doctor`. Without it the verdict is `unknown` and backups are written without retention. A bucket that says it has no Object Lock configuration is believed once a listing of one key, under `s3:ListBucket`, shows it exists |
 | `s3:ListBucket` | `ListObjectsV2` | the previous manifest, the resume check, whether the copy of an unchanged repository is still there, the manifest a drill or restore looks up, the LFS archive |
+| `s3:ListBucketVersions` | `ListObjectVersions` | looking under an object that is not the one gitdr stored. With it `verify` can say that a copy was written over |
 | `s3:GetObject` | `GetObject`, `HeadObject` | reading manifests, signatures and artifacts back. `HeadObject` is the create-only check before each write when `endpoint` is set, and how a write whose answer was lost is settled |
+| `s3:GetObjectVersion` | `GetObject` with a version | reading gitdr's own copy from under what was put on top of it, for `drill` |
 | `s3:GetObjectRetention` | `GetObjectRetention` | confirming that a run's objects hold their lock, on the smallest it wrote and the largest, so a single PUT and an upload in parts are both checked. Optional: without it the manifest says `not-checked` |
 | `s3:PutObject` | `PutObject`; `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload` | artifacts, the signed manifest, the drill report. An artifact over 4 GiB goes in parts, and AWS authorizes those three calls under `s3:PutObject` |
 | `s3:PutObjectRetention` | `PutObject` or `CreateMultipartUpload` with `x-amz-object-lock-*` headers | AWS requires it to set retention on a new object, and `backup` does on every write to a bucket it confirmed immutable |
@@ -128,7 +133,9 @@ An auditor re-running the proof (`verify`, `restore`, `drill -no-report`) needs 
 `s3:GetObjectVersion` on its objects as well. They are for a copy that somebody wrote over, which is
 the day you need the restore.
 
-**Backblaze B2**, an application key restricted to the bucket:
+**Backblaze B2**, an application key restricted to the bucket. This list is derived from the code and
+has not been tested on a live account the same way. Run `gitdr doctor`, then one `backup`, `verify`
+and `drill`, before you rely on it.
 
 ```sh
 b2 key create --bucket my-worm-bucket gitdr-backup \
