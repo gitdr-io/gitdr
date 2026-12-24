@@ -366,6 +366,13 @@ type tokenChecker interface {
 	CheckToken(ctx context.Context) error
 }
 
+// accessChecker is a source whose token was made by hand. There is nothing to mint, and a header made
+// from the token is only the token again, so doctor has the source make a request with it.
+type accessChecker interface {
+	// CheckAccess makes one request with the token and returns the host that took it.
+	CheckAccess(ctx context.Context) (string, error)
+}
+
 // checkSource tests the credential of a source that was built.
 func checkSource(ctx context.Context, src source.Source) checkResult {
 	if tc, ok := src.(tokenChecker); ok && tc.UsesTokenFile() {
@@ -374,13 +381,22 @@ func checkSource(ctx context.Context, src source.Source) checkResult {
 		}
 		return checkResult{Name: "source auth", OK: true, Detail: "token file read and accepted by GitHub"}
 	}
+	if ac, ok := src.(accessChecker); ok {
+		host, err := ac.CheckAccess(ctx)
+		if err != nil {
+			return checkResult{Name: "source auth", OK: false, Detail: err.Error()}
+		}
+		return checkResult{Name: "source auth", OK: true, Detail: "access token accepted by " + host}
+	}
 	if ga, ok := src.(source.GitAuther); ok {
 		if _, err := ga.GitAuthHeader(ctx); err != nil {
 			return checkResult{Name: "source auth", OK: false, Detail: err.Error()}
 		}
 		return checkResult{Name: "source auth", OK: true, Detail: "installation token minted"}
 	}
-	return checkResult{Name: "source", OK: true, Detail: "built"}
+	// No source gitdr has ends here. One that did would have a credential nobody asked about, and that
+	// must not read as one that works.
+	return checkResult{Name: "source auth", OK: false, Detail: "doctor has no way to test this source's credential"}
 }
 
 func emitDoctor(output string, checks []checkResult) int {

@@ -304,9 +304,9 @@ func TestDoctorChecksTheSourceCredential(t *testing.T) {
 			want: checkResult{Name: "source auth", OK: false, Detail: "could not refresh installation id 1's token"},
 		},
 		{
-			name: "a source with no credential",
+			name: "a source doctor cannot ask",
 			src:  builtSource{},
-			want: checkResult{Name: "source", OK: true, Detail: "built"},
+			want: checkResult{Name: "source auth", OK: false, Detail: "doctor has no way to test this source's credential"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

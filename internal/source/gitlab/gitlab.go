@@ -138,6 +138,38 @@ func (s *Source) ListRepos(ctx context.Context, f source.Filter) ([]source.Repo,
 	return out, nil
 }
 
+// CheckAccess makes one API request with the token, for the first of the projects a backup would list,
+// and returns the host that took it. It is how doctor tests a token: GitAuthHeader only writes it out
+// again, whatever it is worth.
+//
+// It asks once, where a backup asks again after a broken connection, a 5xx or a rate limit. An answer is
+// told by its status and never quoted, since an address nobody has checked yet can answer with any page,
+// of any length.
+func (s *Source) CheckAccess(ctx context.Context) (string, error) {
+	once := func(context.Context, *http.Response, error) (bool, error) { return false, nil }
+	projects, resp, err := s.client.Projects.ListProjects(&gitlab.ListProjectsOptions{
+		ListOptions: gitlab.ListOptions{PerPage: 1},
+		Membership:  new(true),
+	}, gitlab.WithContext(ctx), gitlab.WithRequestRetry(once))
+	if resp == nil || ctx.Err() != nil {
+		return "", fmt.Errorf("gitlab: asking %s for its projects: %w", s.host, source.ScrubRedirect(err))
+	}
+	switch status := resp.StatusCode; {
+	case err == nil && len(projects) > 0:
+		return s.host, nil
+	case err == nil:
+		return "", fmt.Errorf("gitlab: %s took the access token, which is a member of no project, so there is nothing to back up", s.host)
+	case status == http.StatusUnauthorized:
+		return "", fmt.Errorf("gitlab: %s refused the access token (401): it is wrong, expired or revoked", s.host)
+	case status == http.StatusForbidden:
+		return "", fmt.Errorf("gitlab: %s will not list projects for this access token (403): check that it has the read_api scope", s.host)
+	case status == http.StatusOK, status == http.StatusNotFound:
+		return "", fmt.Errorf("gitlab: %s did not answer as the GitLab API does: check source.baseURL", s.host)
+	default:
+		return "", fmt.Errorf("gitlab: %s answered %d when asked for its projects", s.host, status)
+	}
+}
+
 // CloneURL returns the HTTPS clone URL (no embedded credentials).
 func (s *Source) CloneURL(_ context.Context, r source.Repo) (string, error) {
 	if r.CloneURL != "" {

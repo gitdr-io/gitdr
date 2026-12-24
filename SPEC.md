@@ -1624,6 +1624,11 @@ and `retention`. A config that fails validation ends the document at `config`, a
 that cannot be set up ends it at `destination`. Either way there is no `worm` check, and so no
 verdict to read.
 
+On GitLab `source auth` asks the API for the first project the token is a member of, and names the
+host that took the token. It fails when the token is refused, when it is a member of no project, and
+when GitLab cannot be reached or something else answers at that address. *Changed after v0.1.28, up to
+which it asked nobody and passed any token.*
+
 Every check has `name`, `ok` and `detail`. `detail` is a sentence gitdr wrote, for a person, and
 nothing should parse it. The `worm` check always has four fields more, each `null` when there is
 nothing to say.

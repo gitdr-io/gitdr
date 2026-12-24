@@ -241,7 +241,8 @@ func TestAnAnswerFromOffTheAPIIsNeverRead(t *testing.T) {
 	api := startServer(t, cert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, forged+"/api/v4/projects", http.StatusFound)
 	}))
-	s, err := newSource(Options{BaseURL: api.URL, Token: glCanary(t)}, nil, api.Client().Transport)
+	tok := glCanary(t)
+	s, err := newSource(Options{BaseURL: api.URL, Token: tok}, nil, api.Client().Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,6 +252,12 @@ func TestAnAnswerFromOffTheAPIIsNeverRead(t *testing.T) {
 	}
 	for _, r := range repos {
 		t.Errorf("listed %s, to be cloned from %s", r.Slug(), r.CloneURL)
+	}
+	// Nor is it what tells doctor that the token works.
+	host, err := s.CheckAccess(context.Background())
+	assertRefused(t, "CheckAccess", err, api.URL, forged, "it leaves the API", tok)
+	if host != "" {
+		t.Errorf("CheckAccess says %q took the token", host)
 	}
 	if n := reached.Load(); n != 0 {
 		t.Errorf("%d requests reached localhost", n)
