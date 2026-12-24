@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -56,6 +57,8 @@ type reply struct {
 	status int
 	header map[string]string
 	body   string
+	// breaks does something else with the request than answer it whole; see broken_test.go.
+	breaks breakage
 }
 
 // primaryLimit is GitHub refusing a request because the installation's hourly limit is spent.
@@ -121,21 +124,33 @@ type fakeAPI struct {
 	asked []string
 	seen  map[string]int
 	// mints counts the requests for an installation token; the first mintFailures of them are
-	// answered with mintStatus instead of a token.
+	// answered with mintStatus instead of a token, or broken off when mintBreaks says how.
 	mints, mintFailures, mintStatus int
+	mintBreaks                      breakage
 }
 
 func newFakeAPI(t *testing.T, clock *fakeClock, answer func(r *http.Request, n int) reply) *fakeAPI {
 	t.Helper()
-	f := &fakeAPI{seen: map[string]int{}}
-	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return startFakeAPI(t, httptest.NewUnstartedServer(nil), clock, answer)
+}
+
+// startFakeAPI is newFakeAPI on srv, which it starts.
+func startFakeAPI(t *testing.T, srv *httptest.Server, clock *fakeClock, answer func(r *http.Request, n int) reply) *fakeAPI {
+	t.Helper()
+	f := &fakeAPI{Server: srv, seen: map[string]int{}}
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Date", clock.now().UTC().Format(http.TimeFormat))
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/access_tokens") {
 			f.mu.Lock()
 			f.mints++
-			refuse, status := f.mints <= f.mintFailures, f.mintStatus
+			refuse, status, breaks := f.mints <= f.mintFailures, f.mintStatus, f.mintBreaks
 			f.mu.Unlock()
+			if refuse && breaks != nil {
+				_, _ = io.Copy(io.Discard, r.Body) // until then the server does not see a client leave
+				breaks(w, r, `{"token":"ghs_x","expires_at":"2099-01-01T00:00:00Z"}`)
+				return
+			}
 			if refuse {
 				w.WriteHeader(status)
 				_, _ = w.Write([]byte(`{"message":"` + http.StatusText(status) + `"}`))
@@ -156,9 +171,14 @@ func newFakeAPI(t *testing.T, clock *fakeClock, answer func(r *http.Request, n i
 		for k, v := range a.header {
 			w.Header().Set(k, v)
 		}
+		if a.breaks != nil {
+			a.breaks(w, r, a.body)
+			return
+		}
 		w.WriteHeader(a.status)
 		_, _ = w.Write([]byte(a.body))
-	}))
+	})
+	srv.Start()
 	t.Cleanup(f.Close)
 	return f
 }
@@ -731,22 +751,5 @@ func TestALimitThatNamesNoTimeWaitsLongerEachTime(t *testing.T) {
 		if want := minutes * time.Minute; slept[i] < want || slept[i] > want+2*time.Second {
 			t.Errorf("wait %d = %s, want %s and at most two seconds more", i+1, slept[i], want)
 		}
-	}
-}
-
-// The real wait ends when its context does. A run stopped during an hour's wait for a rate limit
-// stops now, not when the hour is up.
-func TestTheWaitEndsWithTheContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	start := time.Now()
-	if err := sleepContext(ctx, time.Hour); !errors.Is(err, context.Canceled) {
-		t.Fatalf("sleepContext = %v, want the context's error", err)
-	}
-	if waited := time.Since(start); waited > time.Second {
-		t.Errorf("a cancelled wait took %s", waited)
-	}
-	if err := sleepContext(context.Background(), time.Millisecond); err != nil {
-		t.Errorf("a wait that ran its course = %v, want nil", err)
 	}
 }

@@ -51,14 +51,16 @@ checksum were uploaded before the LFS objects were fetched, so an LFS failure, a
 expired during the fetch for example, always left a partial copy. *Changed in v0.1.21.*
 
 The metadata is fetched first, before the clone, so a wait for a rate limit holds no scratch
-space. A failure likely to pass, a rate limit gitdr could not wait out or a server error that
-outlasted its retries, fails the repository with nothing stored for it, and the next run tries
-again. Any other metadata failure, a permission the credential lacks for example, would fail
-every run the same way, so the code is stored anyway, the bundle, the LFS archive and the
+space. A failure likely to pass, a rate limit gitdr could not wait out, or a server error or a
+broken connection that outlasted its retries, fails the repository with nothing stored for it, and
+the next run tries again. Any other metadata failure, a permission the credential lacks for example,
+would fail every run the same way, so the code is stored anyway, the bundle, the LFS archive and the
 checksum, and the repository then fails on its metadata. Up to v0.1.20 the metadata was fetched
 after the bundle was stored, so a rate limit left a bundle under object lock with no metadata
-beside it, and no checksum either. Only the GitHub source marks a failure as likely to pass, so on
-GitLab every metadata failure stores the code first. *Changed in v0.1.21.*
+beside it, and no checksum either. *Changed in v0.1.21.* On GitLab only a broken connection (§6)
+counts as likely to pass, so a rate limit or a server error that outlasted its retries stores the
+code first. *Changed after v0.1.28, up to which a broken connection counted as lasting, on GitHub too,
+and no failure on GitLab as likely to pass.*
 
 The refs a copy records (§11, `refs`) are the mirror's own, read back once the clone is done:
 `git for-each-ref` and `HEAD`, the shape `git ls-remote` gives. The clone is held to the
@@ -496,6 +498,17 @@ RELEASE.2026-09-22T19-25-18Z.*
   one, two and four seconds apart, and so is a 5xx from the endpoint that mints the App's
   installation token. This covers the repository listing and every metadata request. The GitLab
   client retries a 429 and a 5xx itself. *Added in v0.1.21.*
+- Broken connections. A request whose connection broke off before the whole answer came is sent again
+  as after a 5xx, four times at most and with the same waits, to GitHub and to GitLab. So is one that
+  was refused or reset, one whose host name did not resolve for now, and one that ran out of its time:
+  a minute, the answer included, and five on GitLab, where an administrator can allow a request more
+  than its usual minute. This covers the listing, the metadata and the request that mints the App's
+  token. After the last try the error says that the connection broke off, and the failure counts as
+  likely to pass (§2). What asking again would not change fails at once: a certificate gitdr does not
+  trust, a redirect it refuses, a host name that does not exist, and an answer that came whole and is
+  not the API's. A run that was stopped or is past its deadline does not ask again. *Added after
+  v0.1.28, up to which one answer that broke off failed its repository, or the whole run when it was
+  the list, and a request GitLab never answered was waited for until the run's deadline.*
 - Run deadline. `gitdr backup --deadline <RFC 3339 time>`, or `GITDR_DEADLINE` when the flag is
   not given, stops the run's work at that time. A rate-limit wait that would end later is not
   started, and the repositories still in progress, or not yet reached, fail with the deadline as

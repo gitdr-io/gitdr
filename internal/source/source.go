@@ -8,8 +8,8 @@ import (
 	"errors"
 )
 
-// ErrTransient marks a failure that is likely to pass: a rate limit that could not be waited out,
-// or a server error that outlasted its retries.
+// ErrTransient marks a failure that is likely to pass: a rate limit that could not be waited out, or a
+// server error or a broken connection that outlasted its retries.
 //
 // The pipeline fetches metadata before it writes anything, and stops a repository whose metadata
 // failed this way with nothing stored, because the next run will probably get through. Any other

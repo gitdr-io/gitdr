@@ -876,10 +876,10 @@ func (r *backupRun) backupRepo(ctx context.Context, repo source.Repo, ret dest.R
 
 	// The metadata first, before the clone, so a wait for a rate limit holds no scratch space.
 	// What a failure costs depends on whether it is likely to pass. A transient one, a rate limit
-	// that could not be waited out or a server error that outlasted its retries, fails the
-	// repository here with nothing stored: the next run will probably get through. Any other
-	// failure, a permission missing say, would fail every run the same way, so the code is stored
-	// regardless and the repository fails on its metadata after the uploads.
+	// that could not be waited out, or a server error or a broken connection that outlasted its
+	// retries, fails the repository here with nothing stored: the next run will probably get
+	// through. Any other failure, a permission missing say, would fail every run the same way, so
+	// the code is stored regardless and the repository fails on its metadata after the uploads.
 	meta, metaErr := r.src.FetchMetadata(ctx, repo)
 	if metaErr != nil && (errors.Is(metaErr, source.ErrTransient) || ctx.Err() != nil) {
 		return fail(fmt.Errorf("metadata: %w", metaErr))

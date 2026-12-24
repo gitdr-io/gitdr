@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"time"
 
 	gitlab "gitlab.com/gitlab-org/api/client-go/v3"
 
@@ -25,12 +26,17 @@ type Options struct {
 	Token   string // read-scoped access token
 }
 
+// requestTimeout is the most one API request may take, its answer included. GitLab ends a request after a
+// minute unless its administrator allowed more, and client-go waits for an answer for ever.
+const requestTimeout = 5 * time.Minute
+
 // Source is a read-only GitLab backend.
 type Source struct {
 	client *gitlab.Client
 	token  string
 	host   string
 	logger *slog.Logger
+	sleep  func(context.Context, time.Duration) error
 }
 
 var (
@@ -52,7 +58,7 @@ func newSource(opts Options, logger *slog.Logger, base http.RoundTripper) (*Sour
 	if logger == nil {
 		logger = slog.Default()
 	}
-	var clientOpts []gitlab.ClientOptionFunc
+	clientOpts := []gitlab.ClientOptionFunc{gitlab.WithCustomRetry(retryAnswer)}
 	host := "gitlab.com"
 	if opts.BaseURL != "" {
 		clientOpts = append(clientOpts, gitlab.WithBaseURL(opts.BaseURL))
@@ -73,7 +79,39 @@ func newSource(opts Options, logger *slog.Logger, base http.RoundTripper) (*Sour
 	}
 	api := client.BaseURL()
 	hc.Transport = source.KeepTLS(source.StayOnAPI(api, &apiOnly{next: base, scheme: api.Scheme, host: api.Host}))
-	return &Source{client: client, token: opts.Token, host: host, logger: logger}, nil
+	hc.Timeout = requestTimeout
+	return &Source{client: client, token: opts.Token, host: host, logger: logger, sleep: source.Sleep}, nil
+}
+
+// call sends one API request through fn, and sends it again when the connection broke off before the
+// whole answer came; see source.BrokeOff and source.WaitToRetry. client-go cannot, for an answer cut half
+// way: it decodes one after it is done trying. A 429 and a 5xx stay with it (retryAnswer), and what it
+// gives up on comes back as it is.
+func (s *Source) call(ctx context.Context, fn func() error) error {
+	for failed := 1; ; failed++ {
+		err := source.ScrubRedirect(fn())
+		broke := source.BrokeOff(ctx, "GitLab", err)
+		if broke == nil {
+			return err
+		}
+		if err := source.WaitToRetry(ctx, failed, broke, s.sleep, s.logger); err != nil {
+			return err
+		}
+	}
+}
+
+// retryAnswer is client-go's own rule for which answers to ask for again, a 429 and a 5xx that is not
+// 501. Its rule for a connection it could not make is left out, because call has one: with both, a GitLab
+// that is down was dialled six times in each of four tries.
+func retryAnswer(ctx context.Context, resp *http.Response, err error) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if err != nil {
+		return false, nil
+	}
+	return resp.StatusCode == http.StatusTooManyRequests ||
+		resp.StatusCode >= http.StatusInternalServerError && resp.StatusCode != http.StatusNotImplemented, nil
 }
 
 // apiOnly keeps the token on requests to the API base's scheme and host, and takes it off every
@@ -112,7 +150,7 @@ func (t *apiOnly) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.next.RoundTrip(out)
 }
 
-// ListRepos returns projects the token can access, filtered.
+// ListRepos returns projects the token can access, filtered. Each page goes through call.
 func (s *Source) ListRepos(ctx context.Context, f source.Filter) ([]source.Repo, error) {
 	opt := &gitlab.ListProjectsOptions{
 		ListOptions: gitlab.ListOptions{PerPage: 100},
@@ -120,9 +158,15 @@ func (s *Source) ListRepos(ctx context.Context, f source.Filter) ([]source.Repo,
 	}
 	var out []source.Repo
 	for {
-		projects, resp, err := s.client.Projects.ListProjects(opt, gitlab.WithContext(ctx))
+		var projects []*gitlab.Project
+		var resp *gitlab.Response
+		err := s.call(ctx, func() error {
+			var err error
+			projects, resp, err = s.client.Projects.ListProjects(opt, gitlab.WithContext(ctx))
+			return err
+		})
 		if err != nil {
-			return nil, fmt.Errorf("gitlab: list projects: %w", source.ScrubRedirect(err))
+			return nil, fmt.Errorf("gitlab: list projects: %w", err)
 		}
 		for _, p := range projects {
 			repo := s.toRepo(p)

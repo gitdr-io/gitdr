@@ -2,8 +2,6 @@ package github
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,7 +14,7 @@ import (
 	"gitdr.io/gitdr/internal/source"
 )
 
-// GitHub's rate limits, and its transient 5xx.
+// GitHub's rate limits, its transient 5xx, and connections to it that break.
 //
 // go-github reports a rate limit and does nothing about it. A primary limit comes back as a
 // *github.RateLimitError carrying the reset, a secondary one as a *github.AbuseRateLimitError
@@ -36,13 +34,12 @@ const (
 	// rateLimitSlack is added to every wait for a limit. The reset is in whole seconds, and the
 	// clock here is not GitHub's.
 	rateLimitSlack = time.Second
-	// serverErrorAttempts bounds the tries of a request GitHub answers with a 5xx, waiting
-	// serverErrorBackoff before the first retry and doubling it before each one after.
-	serverErrorAttempts = 4
-	serverErrorBackoff  = time.Second
 )
 
-// call sends one API request through fn, waiting out a rate limit and retrying a 5xx.
+// call sends one API request through fn, waiting out a rate limit, and sending it again after a 5xx or
+// when the connection broke off before the whole answer came; see source.WaitToRetry and
+// source.BrokeOff. Every request but one is a GET. The one that mints the App's token leaves a token
+// behind when its answer is lost, which nobody has and which ends in an hour.
 //
 // A limit is waited for only when the context's deadline leaves room for the wait, and the run's
 // budget for rate-limit waits covers it. When either does not, the request fails now, and the error
@@ -53,13 +50,14 @@ const (
 // served is the answer to that memory, and whether the limit has lifted is GitHub's to say. A
 // retry it refuses again is waited for again, up to rateLimitWaits.
 //
-// A limit it gives up on, and a 5xx that outlasts its tries, are marked source.ErrTransient: the
-// pipeline then stores nothing for the repository, since the next run will probably get through.
+// A limit it gives up on, and a 5xx or a broken connection that outlasts its tries, are marked
+// source.ErrTransient: the pipeline then stores nothing for the repository, since the next run will
+// probably get through.
 // A redirect the source refused is neither, and comes back at once as the refusal alone; see
 // source.ScrubRedirect.
 func (s *Source) call(ctx context.Context, fn func(context.Context) error) error {
 	reqCtx := ctx
-	waits, serverErrors := 0, 0
+	waits, failed := 0, 0
 	for {
 		err := source.ScrubRedirect(fn(reqCtx))
 		if err == nil {
@@ -77,7 +75,7 @@ func (s *Source) call(ctx context.Context, fn func(context.Context) error) error
 			if resume.Before(now) {
 				resume = now
 			}
-			resume = resume.Add(rateLimitSlack + jitter())
+			resume = resume.Add(rateLimitSlack + source.Jitter())
 			if deadline, ok := ctx.Deadline(); ok && resume.After(deadline) {
 				return source.Transient(fmt.Errorf("rate limited until %s, past the deadline of %s: %w",
 					reset.UTC().Format(time.RFC3339), deadline.UTC().Format(time.RFC3339), err))
@@ -94,17 +92,14 @@ func (s *Source) call(ctx context.Context, fn func(context.Context) error) error
 			reqCtx = context.WithValue(ctx, github.BypassRateLimitCheck, true)
 			continue
 		}
-		if !isServerError(err) {
+		if broke := source.BrokeOff(ctx, "GitHub", err); broke != nil {
+			err = broke
+		} else if !isServerError(err) {
 			return err
 		}
-		if serverErrors+1 == serverErrorAttempts {
-			return source.Transient(err)
-		}
-		wait := serverErrorBackoff<<serverErrors + jitter()
-		serverErrors++
-		s.logger.Warn("github server error; retrying", "in", wait.Round(time.Millisecond), "err", err)
-		if serr := s.sleep(ctx, wait); serr != nil {
-			return source.Transient(fmt.Errorf("stopped retrying: %w: %w", serr, err))
+		failed++
+		if err := source.WaitToRetry(ctx, failed, err, s.sleep, s.logger); err != nil {
+			return err
 		}
 	}
 }
@@ -163,14 +158,6 @@ func isServerError(err error) bool {
 	return resp != nil && resp.StatusCode >= http.StatusInternalServerError
 }
 
-// jitter spreads the requests that waited together, so they do not all return in the same instant.
-// Under a second, from crypto/rand though nothing here is secret: semgrep refuses math/rand.
-func jitter() time.Duration {
-	var b [8]byte
-	_, _ = rand.Read(b[:]) // never fails since Go 1.24
-	return time.Duration(binary.BigEndian.Uint64(b[:]) % uint64(time.Second))
-}
-
 // waitBudget is how long one run may spend waiting for rate limits, shared by all its requests.
 //
 // It measures the time the run spends with something waiting, not the sum of every request's
@@ -202,16 +189,4 @@ func (b *waitBudget) reserve(now, resume time.Time) bool {
 		b.until = resume
 	}
 	return true
-}
-
-// sleepContext waits for d, or until ctx is done.
-func sleepContext(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }

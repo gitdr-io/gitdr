@@ -20,7 +20,7 @@ const metaSchema = "gitdr.meta/v1"
 
 // FetchMetadata dumps per-resource metadata as gitdr.meta/v1 JSON using App-compatible
 // per-resource REST endpoints (never the Migrations API). Every request waits out a rate limit
-// and retries a 5xx; see call.
+// and is sent again after a 5xx or a broken connection; see call.
 func (s *Source) FetchMetadata(ctx context.Context, r source.Repo) ([]byte, error) {
 	owner, name := r.Owner, r.Name
 	doc := map[string]any{

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -41,6 +42,9 @@ type Options struct {
 // DefaultMaxRateLimitWait is the most one run waits for rate limits unless told otherwise: one
 // hour, a full window of GitHub's primary limit.
 const DefaultMaxRateLimitWait = time.Hour
+
+// requestTimeout is the most one API request may take, its answer included.
+const requestTimeout = 60 * time.Second
 
 // Source is a read-only GitHub backend.
 type Source struct {
@@ -78,7 +82,7 @@ func newSource(opts Options, logger *slog.Logger, base http.RoundTripper) (*Sour
 	if maxWait <= 0 {
 		maxWait = DefaultMaxRateLimitWait
 	}
-	s := &Source{host: "github.com", logger: logger, now: time.Now, sleep: sleepContext, budget: &waitBudget{max: maxWait}}
+	s := &Source{host: "github.com", logger: logger, now: time.Now, sleep: source.Sleep, budget: &waitBudget{max: maxWait}}
 	// The API base: the one scheme and host a request may carry the token to.
 	apiScheme, apiHost := "https", "api.github.com"
 	if opts.BaseURL != "" {
@@ -121,7 +125,7 @@ func newSource(opts Options, logger *slog.Logger, base http.RoundTripper) (*Sour
 	}
 	// A redirect never leaves TLS, and never leaves the API.
 	api := &url.URL{Scheme: apiScheme, Host: apiHost}
-	httpClient := &http.Client{Transport: source.KeepTLS(source.StayOnAPI(api, rt)), Timeout: 60 * time.Second}
+	httpClient := &http.Client{Transport: source.KeepTLS(source.StayOnAPI(api, rt)), Timeout: requestTimeout}
 
 	clientOpts := []github.ClientOptionsFunc{
 		github.WithHTTPClient(httpClient),
@@ -189,7 +193,7 @@ func (s *Source) CheckToken(ctx context.Context) error {
 }
 
 // ListRepos returns repositories accessible to the installation, filtered. Each page waits out a
-// rate limit and retries a 5xx; see call.
+// rate limit and is asked for again after a 5xx or a broken connection; see call.
 func (s *Source) ListRepos(ctx context.Context, f source.Filter) ([]source.Repo, error) {
 	opt := &github.ListOptions{PerPage: 100}
 	var out []source.Repo
@@ -236,7 +240,8 @@ func (s *Source) CloneURL(_ context.Context, r source.Repo) (string, error) {
 //
 // It is asked for once per git command. With a token file it reads the file each time. In App
 // mode the transport keeps the token it minted and mints a new one within a minute of its
-// expiry, so a run longer than the token's hour keeps working.
+// expiry, so a run longer than the token's hour keeps working. Minting is a request like any other; see
+// call.
 func (s *Source) GitAuthHeader(ctx context.Context) (string, error) {
 	if s.tokenFile != nil {
 		tok, err := s.tokenFile.read()
@@ -245,7 +250,18 @@ func (s *Source) GitAuthHeader(ctx context.Context) (string, error) {
 		}
 		return basicAuthHeader(tok), nil
 	}
-	tok, err := s.transport.Token(ctx)
+	var tok string
+	err := s.call(ctx, func(ctx context.Context) error {
+		// The App's transport sends this request itself, so what the API client does for every other one
+		// is done here: it gets a time limit, and a server that hung up is told from an empty answer.
+		ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+		defer cancel()
+		var err error
+		if tok, err = s.transport.Token(ctx); errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return err
+	})
 	if err != nil {
 		return "", fmt.Errorf("github: installation token: %w", err)
 	}
